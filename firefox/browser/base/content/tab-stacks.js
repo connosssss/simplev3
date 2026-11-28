@@ -10,6 +10,7 @@ var TabStacks = {
   TAB_ID_KEY: "tab-stack.id",
   COLLAPSED_KEY: "tab-stack.collapsed",
   LAST_SELECTED_KEY: "tab-stack.last-selected",
+  NAME_KEY: "tab-stack.name",
 
   get SessionStore() {
     if (this._SessionStore) {
@@ -119,6 +120,22 @@ var TabStacks = {
         this.expandStack(gBrowser.selectedTab);
         this.refresh();
       }
+    };
+
+    this._onTabDblClick = event => {
+      if (event.button !== 0 || event.target.closest(".tab-close-button")) {
+        return;
+      }
+      if (gBrowser.tabContainer.getAttribute("orient") != "horizontal") {
+        return;
+      }
+      let tab = event.target.closest("tab, .tabbrowser-tab");
+      if (!tab || !this.isStacked(tab) || tab !== this.topLevelTab(tab)) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      this.startRenameStack(tab, tab);
     };
 
     this._onDragStart = event => {
@@ -263,6 +280,11 @@ var TabStacks = {
       true
     );
     gBrowser.tabContainer.addEventListener(
+      "dblclick",
+      this._onTabDblClick,
+      true
+    );
+    gBrowser.tabContainer.addEventListener(
       "dragover",
       this._onTabStripDragOver,
       true
@@ -300,6 +322,11 @@ var TabStacks = {
     gBrowser.tabContainer.removeEventListener(
       "mousedown",
       this._onTabMouseDown,
+      true
+    );
+    gBrowser.tabContainer.removeEventListener(
+      "dblclick",
+      this._onTabDblClick,
       true
     );
     gBrowser.tabContainer.removeEventListener(
@@ -973,8 +1000,97 @@ var TabStacks = {
   },
 
   stackName(tab, stackFolders = null) {
+    let customName = this.SessionStore.getCustomTabValue(tab, this.NAME_KEY);
+    if (customName && customName.trim()) {
+      return customName.trim();
+    }
+
     stackFolders ||= this.tabs().filter(candidate => this.isParent(candidate));
     return `Stack ${stackFolders.indexOf(tab) + 1}`;
+  },
+
+  setCustomStackName(tab, name) {
+    if (!tab || tab.closing) {
+      return;
+    }
+    let trimmed = (name || "").trim();
+    if (trimmed) {
+      this.SessionStore.setCustomTabValue(tab, this.NAME_KEY, trimmed);
+    } else {
+      this.SessionStore.deleteCustomTabValue(tab, this.NAME_KEY);
+    }
+  },
+
+  startRenameStack(tab, element) {
+    if (!tab || tab.closing || !element) {
+      return;
+    }
+    if (this._activeRenameCleanup) {
+      this._activeRenameCleanup(true);
+    }
+
+    let tabLabel = element.querySelector(".tab-label");
+    let container = tabLabel?.parentNode;
+    if (!tabLabel || !container) {
+      return;
+    }
+
+    let input = document.createElementNS("http://www.w3.org/1999/xhtml", "input");
+    input.type = "text";
+    input.className = "tab-stack-rename-input";
+    input.value = this.stackName(tab);
+
+    let finished = false;
+    let finish = save => {
+      if (finished) {
+        return;
+      }
+
+      finished = true;
+      this._renamingTab = null;
+      this._renamingElement = null;
+      this._activeRenameCleanup = null;
+      if (save) {
+        this.setCustomStackName(tab, input.value);
+      }
+      input.remove();
+      tabLabel.hidden = false;
+      this.refresh();
+    };
+
+    this._renamingTab = tab;
+    this._renamingElement = element;
+    this._activeRenameCleanup = finish;
+
+    for (let type of ["mousedown", "click", "dblclick"]) {
+      input.addEventListener(type, event => event.stopPropagation());
+    }
+    input.addEventListener("dragstart", event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(true);
+      } 
+      else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(false);
+      } 
+      else {
+        event.stopPropagation();
+      }
+    });
+    input.addEventListener("blur", () => finish(true));
+
+    tabLabel.hidden = true;
+    container.insertBefore(input, tabLabel);
+    input.focus();
+    input.select();
   },
 
   createStackBarTab(tab, selected = tab.selected, folderName = null) {
@@ -1033,6 +1149,9 @@ var TabStacks = {
     button.addEventListener("dblclick", event => {
       event.preventDefault();
       event.stopPropagation();
+      if (folderName && event.button === 0 && !event.target.closest(".tab-close-button")) {
+        this.startRenameStack(tab, button);
+      }
     });
 
     button.addEventListener("click", event => {
@@ -1311,6 +1430,13 @@ var TabStacks = {
     let container = document.getElementById("tab-stack-bars-container");
 
     if (!bar || !container) {
+      return;
+    }
+
+    if (
+      this._renamingElement &&
+      container.contains(this._renamingElement)
+    ) {
       return;
     }
 

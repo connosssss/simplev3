@@ -66,6 +66,19 @@
   pointer-events: none;
 }
 
+.tab-stack-rename-input {
+  appearance: none;
+  background: transparent;
+  border: none;
+  outline: 0px;
+  color: inherit;
+  font: inherit;
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
 #tabbrowser-tabs[orient="vertical"] .tabbrowser-tab[stack-child] > .tab-stack {
   margin-inline-start: calc(var(--stack-depth) * 12px);
 }
