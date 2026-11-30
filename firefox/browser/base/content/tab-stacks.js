@@ -52,7 +52,10 @@ var TabStacks = {
       }
       this.refresh();
     };
-    this._onTabClose = () => this.refresh();
+    this._onTabClose = event => {
+      this.promoteNextStackTab(event.target);
+      this.refresh();
+    };
     this._onTabSelect = event => {
       let root = this.isStacked(event.target)
         ? this.topLevelTab(event.target)
@@ -821,6 +824,74 @@ var TabStacks = {
       gBrowser.clearMultiSelectedTabs();
     }
     this.refresh();
+  },
+
+  /**
+   * Keeps a stack intact when the tab holding it closes by handing the stack
+   * to its next member.
+   * @param {MozTabbrowserTab} closingTab
+   */
+  promoteNextStackTab(closingTab) {
+    let children = this.children(closingTab);
+    if (!children.length) {
+      return;
+    }
+
+    let tabOrder = new Map(this.tabs().map((tab, index) => [tab, index]));
+    children.sort((a, b) => tabOrder.get(a) - tabOrder.get(b));
+    let [newRoot, ...rest] = children;
+    let oldId = this.tabId(closingTab);
+    let newId = this.tabId(newRoot);
+
+    this.setStack(newRoot, this.stackId(closingTab) || "");
+    for (let child of rest) {
+      this.setStack(child, newId);
+    }
+
+    for (let key of [this.COLLAPSED_KEY, this.NAME_KEY, this.LAST_SELECTED_KEY]) {
+      let value = rest.length
+        ? this.SessionStore.getCustomTabValue(closingTab, key)
+        : "";
+      if (key == this.LAST_SELECTED_KEY && value == oldId) {
+        value = "";
+      }
+      if (value) {
+        this.SessionStore.setCustomTabValue(newRoot, key, value);
+      } else {
+        this.SessionStore.deleteCustomTabValue(newRoot, key);
+      }
+    }
+
+    let remembered = this._lastSelectedTabs.get(oldId);
+    this._lastSelectedTabs.delete(oldId);
+    if (rest.length && remembered && remembered != closingTab) {
+      this._lastSelectedTabs.set(newId, remembered);
+    } 
+    
+    else {
+      this._lastSelectedTabs.delete(newId);
+    }
+
+    let ancestor = this.parent(closingTab);
+
+    while (ancestor) {
+      let ancestorId = this.tabId(ancestor);
+      if (
+        this.SessionStore.getCustomTabValue(ancestor, this.LAST_SELECTED_KEY) ==
+        oldId
+      ) {
+        this.SessionStore.setCustomTabValue(
+          ancestor,
+          this.LAST_SELECTED_KEY,
+          newId
+        );
+      }
+      
+      if (this._lastSelectedTabs.get(ancestorId) == closingTab) {
+        this._lastSelectedTabs.set(ancestorId, newRoot);
+      }
+      ancestor = this.parent(ancestor);
+    }
   },
 
   isCollapsed(tab) {
