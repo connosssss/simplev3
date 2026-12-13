@@ -55,6 +55,17 @@
   display: none !important;
 }
 
+#tabbrowser-tabs[orient="vertical"] .tabbrowser-tab[stack-hidden] {
+  display: none !important;
+}
+
+#tabbrowser-tabs[orient="horizontal"] .tabbrowser-tab[stack-folder] {
+  --tab-background-color-selected: var(--tab-background-color);
+  --tab-border-color-selected: var(--tab-border-color);
+  --tab-text-color-selected: var(--tab-text-color);
+  --tab-box-shadow-selected: none;
+}
+
 .tabbrowser-tab[stack-current] > .tab-stack > .tab-background {
   background-color: color-mix(in srgb, white 8%, transparent) !important;
 }

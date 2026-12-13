@@ -2,102 +2,253 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
- // testing is automated
+// testing is automated
 
-add_task(async function test_tab_stacks() {
-  let parent = BrowserTestUtils.addTab(gBrowser, "about:blank");
-  let child = BrowserTestUtils.addTab(gBrowser, "about:blank");
-  let grandchild = BrowserTestUtils.addTab(gBrowser, "about:blank");
+function addTabs(...urls) {
+  return urls.map(url =>
+    BrowserTestUtils.addTab(gBrowser, url, { skipAnimation: true })
+  );
+}
 
-  TabStacks.stack(child, parent);
-  TabStacks.stack(grandchild, child);
-  Assert.ok(child.hasAttribute("stack-child"), "child is stacked");
-  Assert.equal(
-    child.style.getPropertyValue("--stack-depth"),
-    "1",
-    "child is one level deep"
-  );
-  Assert.equal(
-    grandchild.style.getPropertyValue("--stack-depth"),
-    "1",
-    "stack members share one depth"
-  );
+function removeTabs(tabs) {
+  for (let tab of tabs.toReversed()) {
+    if (!tab.closing && gBrowser.tabs.includes(tab)) {
+      BrowserTestUtils.removeTab(tab);
+    }
+  }
+}
 
-  TabStacks.toggle(parent);
-  Assert.ok(
-    child.hasAttribute("stack-hidden"),
-    "collapsing a parent hides its descendants"
+function inTabOrder(tabs) {
+  return [...tabs].sort(
+    (a, b) => gBrowser.tabs.indexOf(a) - gBrowser.tabs.indexOf(b)
   );
-  gBrowser.selectedTab = grandchild;
-  Assert.ok(
-    !parent.hasAttribute("stack-collapsed"),
-    "selecting a stack member expands its stack"
-  );
-  Assert.deepEqual(
-    TabStacks.stackRows(),
-    [
-      [parent, child],
-      [child, grandchild],
-    ],
-    "Nested stacks keep separate expandable rows"
-  );
-  let stackRows = document.querySelectorAll(".tab-stack-bar-row");
-  let outerTabs = stackRows[0].querySelectorAll(".tab-stack-tab");
-  let innerTabs = stackRows[1].querySelectorAll(".tab-stack-tab");
-  Assert.equal(
-    outerTabs[1].getAttribute("label"),
-    "Stack 2",
-    "A nested stack is a folder in its parent's row"
-  );
-  Assert.ok(
-    !outerTabs[1].hasAttribute("stack-current"),
-    "A nested stack folder is never an active tab"
-  );
-  Assert.ok(
-    !outerTabs[1].hasAttribute("selected"),
-    "A nested stack folder does not mirror its member's selection"
-  );
-  Assert.equal(
-    innerTabs[0].getAttribute("label"),
-    child.label,
-    "A nested stack's own row shows its real page title"
-  );
-  Assert.equal(
-    parent.querySelector(".tab-icon-image").hidden,
-    true,
-    "The outer stack folder has no icon"
-  );
-  Assert.equal(
-    outerTabs[1].querySelector(".tab-icon-image").hidden,
-    true,
-    "A nested stack folder has no icon"
-  );
-  Assert.equal(
-    innerTabs[0].querySelector(".tab-icon-image").hidden,
-    false,
-    "A stack member keeps its page icon in its own row"
-  );
+}
 
-  gBrowser.selectedTab = parent;
-  BrowserTestUtils.removeTab(parent);
-  Assert.ok(
-    child.hasAttribute("stack-current"),
-    "closing the current tab promotes the next stack member"
-  );
-  Assert.ok(
-    grandchild.hasAttribute("stack-child"),
-    "the other member remains a child"
-  );
+async function withOrientation(orient, callback) {
+  let tabContainer = gBrowser.tabContainer;
+  let originalOrientation = tabContainer.getAttribute("orient");
+  tabContainer.setAttribute("orient", orient);
+  TabStacks.refresh();
+  try {
+    await callback();
+  } finally {
+    TabStacks._resetDragState();
+    if (originalOrientation) {
+      tabContainer.setAttribute("orient", originalOrientation);
+    } else {
+      tabContainer.removeAttribute("orient");
+    }
+    TabStacks.refresh();
+  }
+}
 
-  TabStacks.unstack(grandchild);
-  Assert.ok(
-    !grandchild.hasAttribute("stack-child"),
-    "unstack removes the child from its stack"
-  );
-  BrowserTestUtils.removeTab(grandchild);
-  BrowserTestUtils.removeTab(child);
+add_task(async function test_vertical_folders_nest_and_collapse() {
+  let tabs = addTabs("about:blank", "about:blank", "about:blank");
+  let [parent, child, grandchild] = tabs;
+
+  try {
+    await withOrientation("vertical", async () => {
+      TabStacks.stack(child, parent);
+      TabStacks.stack(grandchild, child);
+      Assert.equal(TabStacks.parent(child), parent, "child is in parent");
+      Assert.equal(
+        TabStacks.parent(grandchild),
+        child,
+        "grandchild is in child's nested folder"
+      );
+      Assert.equal(
+        child.style.getPropertyValue("--stack-depth"),
+        "1",
+        "child is one level deep"
+      );
+      Assert.equal(
+        grandchild.style.getPropertyValue("--stack-depth"),
+        "2",
+        "A nested folder's tabs are one level deeper"
+      );
+
+      TabStacks.toggle(parent);
+      Assert.ok(parent.hasAttribute("stack-collapsed"), "parent is collapsed");
+      for (let tab of [child, grandchild]) {
+        Assert.ok(
+          tab.hasAttribute("stack-hidden"),
+          "collapsing a parent hides its descendants"
+        );
+        Assert.equal(
+          getComputedStyle(tab).display,
+          "none",
+          "A collapsed folder's tabs are not shown"
+        );
+      }
+      Assert.notEqual(
+        getComputedStyle(parent).display,
+        "none",
+        "A collapsed folder's own tab stays visible"
+      );
+
+      gBrowser.selectedTab = grandchild;
+      Assert.ok(
+        !TabStacks.isCollapsed(parent),
+        "selecting a stack member expands its stack"
+      );
+      Assert.notEqual(
+        getComputedStyle(grandchild).display,
+        "none",
+        "The selected member is shown again"
+      );
+    });
+  } finally {
+    removeTabs(tabs);
+  }
 });
 
+add_task(async function test_closing_a_folder_tab_keeps_its_folder() {
+  let tabs = addTabs(
+    "about:blank",
+    "about:blank",
+    "about:blank",
+    "about:blank"
+  );
+  let [parent, child, grandchild, sibling] = tabs;
+
+  try {
+    TabStacks.stack(child, parent);
+    TabStacks.stack(grandchild, child);
+    TabStacks.stack(sibling, parent);
+    TabStacks.setCustomStackName(parent, "Research");
+
+    BrowserTestUtils.removeTab(parent);
+    Assert.ok(!TabStacks.isChild(child), "The first member takes the folder");
+    Assert.equal(
+      TabStacks.parent(sibling),
+      child,
+      "The other members move into the new folder tab"
+    );
+    Assert.equal(
+      TabStacks.parent(grandchild),
+      child,
+      "The new folder tab keeps its own members"
+    );
+    Assert.equal(
+      TabStacks.stackName(child),
+      "Research",
+      "The folder keeps its name"
+    );
+
+    TabStacks.unstack(grandchild);
+    Assert.ok(
+      !TabStacks.isStacked(grandchild),
+      "unstack removes the child from its stack"
+    );
+  } finally {
+    removeTabs(tabs);
+  }
+});
+
+add_task(async function test_horizontal_nested_folder_rows() {
+  let tabs = addTabs("about:blank", "about:blank", "about:blank");
+  let [parent, child, grandchild] = tabs;
+
+  try {
+    await withOrientation("horizontal", async () => {
+      TabStacks.stack(child, parent);
+      TabStacks.stack(grandchild, child);
+      gBrowser.selectedTab = grandchild;
+
+      Assert.ok(parent.hasAttribute("stack-folder"), "parent is a folder tab");
+      for (let tab of [child, grandchild]) {
+        Assert.ok(
+          tab.hasAttribute("stack-child"),
+          "Members are stack children"
+        );
+        Assert.equal(
+          getComputedStyle(tab).display,
+          "none",
+          "Members are not shown in the outer tab bar"
+        );
+      }
+      Assert.deepEqual(
+        TabStacks.stackRows(),
+        [
+          [parent, child],
+          [child, grandchild],
+        ],
+        "Nested stacks keep separate expandable rows"
+      );
+
+      let stackRows = document.querySelectorAll(".tab-stack-bar-row");
+      let outerTabs = stackRows[0].querySelectorAll(".tab-stack-tab");
+      let innerTabs = stackRows[1].querySelectorAll(".tab-stack-tab");
+      Assert.equal(
+        outerTabs[1].getAttribute("label"),
+        "Stack 2",
+        "A nested stack is a folder in its parent's row"
+      );
+      Assert.ok(
+        !outerTabs[1].hasAttribute("stack-current"),
+        "A nested stack folder is never an active tab"
+      );
+      Assert.ok(
+        !outerTabs[1].hasAttribute("selected"),
+        "A nested stack folder does not mirror its member's selection"
+      );
+      Assert.equal(
+        innerTabs[0].getAttribute("label"),
+        child.label,
+        "A nested stack's own row shows its real page title"
+      );
+      Assert.equal(
+        parent.querySelector(".tab-icon-image").hidden,
+        true,
+        "The outer stack folder has no icon"
+      );
+      Assert.equal(
+        outerTabs[1].querySelector(".tab-icon-image").hidden,
+        true,
+        "A nested stack folder has no icon"
+      );
+      Assert.equal(
+        innerTabs[0].querySelector(".tab-icon-image").hidden,
+        false,
+        "A stack member keeps its page icon in its own row"
+      );
+    });
+  } finally {
+    removeTabs(tabs);
+  }
+});
+
+add_task(async function test_folder_name_survives_page_title_change() {
+  let tabs = addTabs("about:blank", "about:blank");
+  let [parent, child] = tabs;
+
+  try {
+    await withOrientation("horizontal", async () => {
+      TabStacks.stack(child, parent);
+      TabStacks.setCustomStackName(parent, "Research");
+      TabStacks.refresh();
+      let label = parent.querySelector(".tab-label");
+      Assert.equal(label.textContent, "Research", "The folder shows its name");
+
+      BrowserTestUtils.startLoadingURIString(
+        parent.linkedBrowser,
+        "data:text/html,<title>Page title</title>"
+      );
+      await BrowserTestUtils.browserLoaded(parent.linkedBrowser);
+      await TestUtils.waitForCondition(
+        () => parent.label == "Page title",
+        "The page title reaches the tab"
+      );
+      Assert.equal(
+        label.textContent,
+        "Research",
+        "The folder keeps its name when its page title changes"
+      );
+    });
+  } finally {
+    removeTabs(tabs);
+  }
+});
 
 add_task(async function test_active_stack_gets_a_stack_bar() {
   let parent = BrowserTestUtils.addTab(gBrowser, "about:blank", {
@@ -146,9 +297,8 @@ add_task(async function test_active_stack_gets_a_stack_bar() {
     "The outer stack folder is never an active tab"
   );
   Assert.deepEqual(
-    Array.from(
-      container.querySelectorAll(".tab-stack-tab"),
-      button => button.getAttribute("label")
+    Array.from(container.querySelectorAll(".tab-stack-tab"), button =>
+      button.getAttribute("label")
     ),
     [parent.label, child.label],
     "The stack bar preserves the stack's tab order"
@@ -197,42 +347,40 @@ add_task(async function test_active_stack_gets_a_stack_bar() {
 });
 
 add_task(async function test_stack_bar_new_tab_button_adds_to_active_stack() {
-  let parent = BrowserTestUtils.addTab(gBrowser, "about:blank", {
-    skipAnimation: true,
-  });
-  let child = BrowserTestUtils.addTab(gBrowser, "about:config", {
-    skipAnimation: true,
-  });
-  TabStacks.stack(child, parent);
-  gBrowser.selectedTab = parent;
+  let tabs = addTabs("about:blank", "about:config");
+  let [parent, child] = tabs;
 
-  let bar = document.getElementById("tab-stack-bars");
-  let container = document.getElementById("tab-stack-bars-container");
-  await TestUtils.waitForCondition(
-    () => !bar.hidden,
-    "The stack bar is visible before opening a tab"
-  );
+  try {
+    TabStacks.stack(child, parent);
+    gBrowser.selectedTab = parent;
 
-  let button = container.querySelector(".tab-stack-newtab-button");
-  is(
-    button,
-    container.lastElementChild.lastElementChild,
-    "The button follows the stack tabs"
-  );
+    let bar = document.getElementById("tab-stack-bars");
+    let container = document.getElementById("tab-stack-bars-container");
+    await TestUtils.waitForCondition(
+      () => !bar.hidden,
+      "The stack bar is visible before opening a tab"
+    );
 
-  let nativeButton = document.getElementById("tabs-newtab-button");
-  let newTabPromise = BrowserTestUtils
-    .waitForEvent(gBrowser.tabContainer, "TabOpen")
-    .then(event => event.target);
-  EventUtils.synthesizeMouseAtCenter(nativeButton, {}, window);
-  let newTab = await newTabPromise;
+    let button = container.querySelector(".tab-stack-newtab-button");
+    is(
+      button,
+      container.lastElementChild.lastElementChild,
+      "The button follows the stack tabs"
+    );
 
-  await TestUtils.waitForCondition(
-    () => container.querySelectorAll(".tab-stack-tab").length == 3,
-    "The new tab is immediately rendered in the stack bar"
-  );
-  await TestUtils.waitForCondition(
-    () => {
+    let newTabPromise = BrowserTestUtils.waitForEvent(
+      gBrowser.tabContainer,
+      "TabOpen"
+    ).then(event => event.target);
+    EventUtils.synthesizeMouseAtCenter(button, {}, window);
+    let newTab = await newTabPromise;
+    tabs.push(newTab);
+
+    await TestUtils.waitForCondition(
+      () => container.querySelectorAll(".tab-stack-tab").length == 3,
+      "The new tab is immediately rendered in the stack bar"
+    );
+    await TestUtils.waitForCondition(() => {
       let stackTab = container.querySelectorAll(".tab-stack-tab")[2];
       return (
         stackTab.getAttribute("label") == newTab.label &&
@@ -240,24 +388,17 @@ add_task(async function test_stack_bar_new_tab_button_adds_to_active_stack() {
         stackTab.querySelector(".tab-icon-image").hasAttribute("fadein") &&
         stackTab.querySelector(".tab-close-button").hasAttribute("fadein")
       );
-    },
-    "The new tab's label, favicon, and close button render after its fade-in"
-  );
-  is(
-    TabStacks.stackId(newTab),
-    TabStacks.stackId(parent),
-    "The new tab joins the active stack"
-  );
-  is(gBrowser.selectedTab, newTab, "The new tab is selected");
-  is(
-    TabStacks.stackTabs(parent).at(-1),
-    newTab,
-    "The new tab is appended to the stack"
-  );
-
-  BrowserTestUtils.removeTab(newTab);
-  BrowserTestUtils.removeTab(child);
-  BrowserTestUtils.removeTab(parent);
+    }, "The new tab's label, favicon, and close button render after its fade-in");
+    is(TabStacks.parent(newTab), parent, "The new tab joins the active stack");
+    is(gBrowser.selectedTab, newTab, "The new tab is selected");
+    is(
+      TabStacks.stackTabs(parent).at(-1),
+      newTab,
+      "The new tab is appended to the stack"
+    );
+  } finally {
+    removeTabs(tabs);
+  }
 });
 
 add_task(async function test_stack_bar_hides_outside_active_stack() {
@@ -326,7 +467,7 @@ add_task(async function test_stack_remembers_its_last_selected_tab() {
     "Switching to a regular tab does not make the stack folder active"
   );
 
-  gBrowser.selectedTab = firstChild;
+  gBrowser.selectedTab = firstParent;
   Assert.equal(
     gBrowser.selectedTab,
     firstChild,
@@ -343,8 +484,7 @@ add_task(async function test_stack_remembers_its_last_selected_tab() {
 add_task(async function test_only_related_tabs_join_active_stack() {
   let pageURL = getRootDirectory(gTestPath).replace(
     "chrome://mochitests/content",
-    // eslint-disable-next-line @microsoft/sdl/no-insecure-url
-    "http://example.com"
+    "https://example.com"
   );
   pageURL += "file_new_tab_page.html";
 
@@ -357,13 +497,17 @@ add_task(async function test_only_related_tabs_join_active_stack() {
     gBrowser.tabContainer.setAttribute("orient", "horizontal");
     gBrowser.selectedTab = parent;
 
-    let newTabPromise = BrowserTestUtils
-      .waitForEvent(gBrowser.tabContainer, "TabOpen")
-      .then(event => event.target);
+    let newTabPromise = BrowserTestUtils.waitForEvent(
+      gBrowser.tabContainer,
+      "TabOpen"
+    ).then(event => event.target);
     BrowserCommands.openTab();
     let newTab = await newTabPromise;
     is(newTab.openerTab, null, "The new-tab button has no source tab");
-    ok(!TabStacks.stackId(newTab), "The new-tab button opens outside a stack");
+    ok(
+      !TabStacks.isStacked(newTab),
+      "The new-tab button opens outside a stack"
+    );
     BrowserTestUtils.removeTab(newTab);
 
     for (let click of [{ ctrlKey: true }, { button: 1 }]) {
@@ -381,8 +525,8 @@ add_task(async function test_only_related_tabs_join_active_stack() {
       let relatedTab = await relatedTabPromise;
       is(relatedTab.openerTab, parent, "The link keeps its source tab");
       is(
-        TabStacks.stackId(relatedTab),
-        TabStacks.stackId(parent),
+        TabStacks.parent(relatedTab),
+        parent,
         "A Ctrl-clicked or middle-clicked link joins the horizontal stack"
       );
       BrowserTestUtils.removeTab(relatedTab);
@@ -405,7 +549,7 @@ add_task(async function test_script_opened_tabs_join_source_stack() {
     "data:text/html," +
       [
         '<a id="scripted-link" href="about:blank"',
-        'onclick="event.preventDefault(); window.open(\'about:blank\', \'_blank\');">',
+        "onclick=\"event.preventDefault(); window.open('about:blank', '_blank');\">",
         "Open</a>",
       ].join(" ")
   );
@@ -428,8 +572,8 @@ add_task(async function test_script_opened_tabs_join_source_stack() {
 
     is(newTab.openerTab, parent, "The scripted tab keeps its source tab");
     is(
-      TabStacks.stackId(newTab),
-      TabStacks.stackId(parent),
+      TabStacks.parent(newTab),
+      parent,
       "A scripted Ctrl-clicked link joins its source stack"
     );
     BrowserTestUtils.removeTab(newTab);
@@ -440,296 +584,202 @@ add_task(async function test_script_opened_tabs_join_source_stack() {
 });
 
 add_task(async function test_drag_tab_from_regular_tabbar_into_stack_tabbar() {
-  let parent = BrowserTestUtils.addTab(gBrowser, "about:blank", {
-    skipAnimation: true,
-  });
-  let child = BrowserTestUtils.addTab(gBrowser, "about:config", {
-    skipAnimation: true,
-  });
+  let tabs = addTabs("about:blank", "about:config");
+  let [parent, child] = tabs;
   TabStacks.stack(child, parent);
-
-  let originalOrientation = gBrowser.tabContainer.getAttribute("orient");
-  gBrowser.tabContainer.setAttribute("orient", "horizontal");
-  gBrowser.selectedTab = parent;
 
   let bar = document.getElementById("tab-stack-bars");
   let container = document.getElementById("tab-stack-bars-container");
-  await TestUtils.waitForCondition(
-    () =>
-      !bar.hidden && container.querySelectorAll(".tab-stack-tab").length == 2,
-    "The active stack's tabs are shown in a stack bar"
-  );
-
-  let externalTab = null;
-  let externalTab2 = null;
-  let externalTab3 = null;
-  let pinnedTab = null;
-
-  externalTab = BrowserTestUtils.addTab(gBrowser, "about:robots", {
-    skipAnimation: true,
-  });
-  ok(!TabStacks.stackId(externalTab), "externalTab is initially not in a stack");
+  let dropTab = (tab, target, clientX) => {
+    let rect = target.getBoundingClientRect();
+    EventUtils.synthesizeDrop(
+      tab,
+      target,
+      [[{ type: "application/x-moz-tabbrowser-tab", data: tab }]],
+      "move",
+      window,
+      window,
+      { clientX: clientX(rect), clientY: rect.top + rect.height / 2 }
+    );
+  };
 
   try {
-    // 1. Drop after a button in the stack bar
-    let buttons = container.querySelectorAll(".tab-stack-tab");
-    let targetButton = buttons[1]; // child button
-    let rect = targetButton.getBoundingClientRect();
-    EventUtils.synthesizeDrop(
-      externalTab,
-      targetButton,
-      [[{ type: "application/x-moz-tabbrowser-tab", data: externalTab }]],
-      "move",
-      window,
-      window,
-      {
-        clientX: rect.left + rect.width * 0.75,
-        clientY: rect.top + rect.height / 2,
-      }
-    );
+    await withOrientation("horizontal", async () => {
+      gBrowser.selectedTab = parent;
+      await TestUtils.waitForCondition(
+        () =>
+          !bar.hidden &&
+          container.querySelectorAll(".tab-stack-tab").length == 2,
+        "The active stack's tabs are shown in a stack bar"
+      );
 
-    await TestUtils.waitForCondition(
-      () =>
-        TabStacks.stackId(externalTab) == TabStacks.stackId(parent) &&
-        container.querySelectorAll(".tab-stack-tab").length == 3,
-      "externalTab joined the stack and is displayed in the stack bar"
-    );
+      // 1. Drop after a button in the stack bar
+      let [externalTab] = addTabs("about:robots");
+      tabs.push(externalTab);
+      ok(!TabStacks.isStacked(externalTab), "externalTab is not in a stack");
+      dropTab(
+        externalTab,
+        container.querySelectorAll(".tab-stack-tab")[1],
+        rect => rect.left + rect.width * 0.75
+      );
+      await TestUtils.waitForCondition(
+        () =>
+          TabStacks.parent(externalTab) == parent &&
+          container.querySelectorAll(".tab-stack-tab").length == 3,
+        "externalTab joined the stack and is displayed in the stack bar"
+      );
+      Assert.deepEqual(
+        TabStacks.stackTabs(parent),
+        [parent, child, externalTab],
+        "externalTab was inserted after the child tab"
+      );
 
-    Assert.deepEqual(
-      TabStacks.stackTabs(parent),
-      [parent, child, externalTab],
-      "externalTab was inserted after the child tab"
-    );
+      // 2. Drop before the first button
+      let [externalTab2] = addTabs("about:mozilla");
+      tabs.push(externalTab2);
+      dropTab(
+        externalTab2,
+        container.querySelectorAll(".tab-stack-tab")[0],
+        rect => rect.left + rect.width * 0.25
+      );
+      await TestUtils.waitForCondition(
+        () =>
+          TabStacks.parent(externalTab2) == parent &&
+          container.querySelectorAll(".tab-stack-tab").length == 4,
+        "externalTab2 joined the stack at the beginning"
+      );
+      Assert.equal(
+        container.querySelector(".tab-stack-tab").tab,
+        externalTab2,
+        "externalTab2 is now the first tab in the stack bar"
+      );
 
-    // 2. Drop before the first button (becomes the new parent)
-    externalTab2 = BrowserTestUtils.addTab(gBrowser, "about:mozilla", {
-      skipAnimation: true,
+      // 3. Drop onto empty area of stack bar row (appends to end)
+      let [externalTab3] = addTabs("about:license");
+      tabs.push(externalTab3);
+      dropTab(
+        externalTab3,
+        container.querySelector(".tab-stack-bar-row"),
+        rect => rect.right - 5
+      );
+      await TestUtils.waitForCondition(
+        () =>
+          TabStacks.parent(externalTab3) == parent &&
+          container.querySelectorAll(".tab-stack-tab").length == 5,
+        "externalTab3 joined the stack at the end via row drop"
+      );
+      Assert.equal(
+        TabStacks.stackTabs(parent).at(-1),
+        externalTab3,
+        "externalTab3 was appended to the end of the stack"
+      );
+
+      // 4. Dropping a pinned tab is rejected
+      let [pinnedTab] = addTabs("about:config");
+      tabs.push(pinnedTab);
+      gBrowser.pinTab(pinnedTab);
+      dropTab(
+        pinnedTab,
+        container.querySelector(".tab-stack-bar-row"),
+        rect => rect.right - 5
+      );
+      Assert.ok(
+        !TabStacks.isStacked(pinnedTab),
+        "Pinned tab was not added to stack"
+      );
+      Assert.equal(
+        container.querySelectorAll(".tab-stack-tab").length,
+        5,
+        "Stack count remained unchanged after pinned tab drop attempt"
+      );
     });
-    let firstButton = container.querySelectorAll(".tab-stack-tab")[0];
-    let rectFirst = firstButton.getBoundingClientRect();
-    EventUtils.synthesizeDrop(
-      externalTab2,
-      firstButton,
-      [[{ type: "application/x-moz-tabbrowser-tab", data: externalTab2 }]],
-      "move",
-      window,
-      window,
-      {
-        clientX: rectFirst.left + rectFirst.width * 0.25,
-        clientY: rectFirst.top + rectFirst.height / 2,
-      }
-    );
-
-    await TestUtils.waitForCondition(
-      () =>
-        TabStacks.stackId(externalTab2) == TabStacks.stackId(parent) &&
-        container.querySelectorAll(".tab-stack-tab").length == 4,
-      "externalTab2 joined the stack at the beginning"
-    );
-
-    Assert.equal(
-      TabStacks.stackTabs(parent)[0],
-      externalTab2,
-      "externalTab2 is now the first tab of the stack"
-    );
-    Assert.ok(
-      externalTab2.hasAttribute("stack-current"),
-      "externalTab2 is marked as stack current tab"
-    );
-
-    // 3. Drop onto empty area of stack bar row (appends to end)
-    externalTab3 = BrowserTestUtils.addTab(gBrowser, "about:license", {
-      skipAnimation: true,
-    });
-    let row = container.querySelector(".tab-stack-bar-row");
-    let rowRect = row.getBoundingClientRect();
-    EventUtils.synthesizeDrop(
-      externalTab3,
-      row,
-      [[{ type: "application/x-moz-tabbrowser-tab", data: externalTab3 }]],
-      "move",
-      window,
-      window,
-      {
-        clientX: rowRect.right - 5,
-        clientY: rowRect.top + rowRect.height / 2,
-      }
-    );
-
-    await TestUtils.waitForCondition(
-      () =>
-        TabStacks.stackId(externalTab3) == TabStacks.stackId(parent) &&
-        container.querySelectorAll(".tab-stack-tab").length == 5,
-      "externalTab3 joined the stack at the end via row drop"
-    );
-
-    Assert.equal(
-      TabStacks.stackTabs(parent).at(-1),
-      externalTab3,
-      "externalTab3 was appended to the end of the stack"
-    );
-
-    // 4. Dropping a pinned tab is rejected
-    pinnedTab = BrowserTestUtils.addTab(gBrowser, "about:config", {
-      skipAnimation: true,
-    });
-    gBrowser.pinTab(pinnedTab);
-    let newRow = container.querySelector(".tab-stack-bar-row");
-    let newRowRect = newRow.getBoundingClientRect();
-    EventUtils.synthesizeDrop(
-      pinnedTab,
-      newRow,
-      [[{ type: "application/x-moz-tabbrowser-tab", data: pinnedTab }]],
-      "move",
-      window,
-      window,
-      {
-        clientX: newRowRect.right - 5,
-        clientY: newRowRect.top + newRowRect.height / 2,
-      }
-    );
-
-    Assert.ok(!TabStacks.stackId(pinnedTab), "Pinned tab was not added to stack");
-    Assert.equal(
-      container.querySelectorAll(".tab-stack-tab").length,
-      5,
-      "Stack count remained unchanged after pinned tab drop attempt"
-    );
   } finally {
-    TabStacks._isDraggingTab = false;
-    TabStacks._mouseDownOnTab = false;
-    TabStacks._draggedStackTab = null;
-    TabStacks._draggedExternalTab = null;
-    if (pinnedTab) {
-      BrowserTestUtils.removeTab(pinnedTab);
-    }
-    if (externalTab3) {
-      BrowserTestUtils.removeTab(externalTab3);
-    }
-    if (externalTab2) {
-      BrowserTestUtils.removeTab(externalTab2);
-    }
-    if (externalTab) {
-      BrowserTestUtils.removeTab(externalTab);
-    }
-    if (originalOrientation) {
-      gBrowser.tabContainer.setAttribute("orient", originalOrientation);
-    } else {
-      gBrowser.tabContainer.removeAttribute("orient");
-    }
+    removeTabs(tabs);
   }
-
-  BrowserTestUtils.removeTab(child);
-  BrowserTestUtils.removeTab(parent);
 });
 
 add_task(async function test_drag_tab_from_stack_tabbar_to_regular_tabbar() {
-  let parent = BrowserTestUtils.addTab(gBrowser, "about:blank", {
-    skipAnimation: true,
-  });
-  let child1 = BrowserTestUtils.addTab(gBrowser, "about:config", {
-    skipAnimation: true,
-  });
-  let child2 = BrowserTestUtils.addTab(gBrowser, "about:robots", {
-    skipAnimation: true,
-  });
-  TabStacks.stack(child1, parent);
-  TabStacks.stack(child2, child1);
-
-  let originalOrientation = gBrowser.tabContainer.getAttribute("orient");
-  gBrowser.tabContainer.setAttribute("orient", "horizontal");
-  gBrowser.selectedTab = parent;
+  let tabs = addTabs(
+    "about:blank",
+    "about:config",
+    "about:robots",
+    "about:mozilla"
+  );
+  let [parent, child, nested, nestedChild] = tabs;
+  TabStacks.stack(child, parent);
+  TabStacks.stack(nested, parent);
+  TabStacks.stack(nestedChild, nested);
 
   let bar = document.getElementById("tab-stack-bars");
   let container = document.getElementById("tab-stack-bars-container");
-  await TestUtils.waitForCondition(
-    () =>
-      !bar.hidden && container.querySelectorAll(".tab-stack-tab").length == 3,
-    "The stack bar is shown with 3 tabs"
-  );
+  let dragOut = (button, tab, target) => {
+    let rect = target.getBoundingClientRect();
+    TabStacks._draggedStackTab = tab;
+    EventUtils.synthesizeDrop(
+      button,
+      target,
+      [[{ type: "application/x-moz-tabbrowser-tab", data: tab }]],
+      "move",
+      window,
+      window,
+      { clientX: rect.right + 5, clientY: rect.top + rect.height / 2 }
+    );
+  };
 
   try {
-    // 1. Drag child1 from the stack bar into the regular tab bar (after parent)
-    let buttons = container.querySelectorAll(".tab-stack-tab");
-    let child1Button = buttons[1];
-    let parentRect = parent.getBoundingClientRect();
+    await withOrientation("horizontal", async () => {
+      gBrowser.selectedTab = parent;
+      await TestUtils.waitForCondition(
+        () =>
+          !bar.hidden &&
+          container.querySelectorAll(".tab-stack-tab").length == 3,
+        "The stack bar shows the folder's tab, child and nested folder"
+      );
 
-    TabStacks._draggedStackTab = child1;
-    EventUtils.synthesizeDrop(
-      child1Button,
-      parent,
-      [[{ type: "application/x-moz-tabbrowser-tab", data: child1 }]],
-      "move",
-      window,
-      window,
-      {
-        clientX: parentRect.right + 5,
-        clientY: parentRect.top + parentRect.height / 2,
-      }
-    );
+      // 1. Drag child from the stack bar into the regular tab bar
+      dragOut(container.querySelectorAll(".tab-stack-tab")[1], child, parent);
+      await TestUtils.waitForCondition(
+        () =>
+          !TabStacks.isStacked(child) &&
+          container.querySelectorAll(".tab-stack-tab").length == 2,
+        "child was unstacked and removed from the stack bar"
+      );
+      Assert.notEqual(
+        getComputedStyle(child).display,
+        "none",
+        "child is now visible in the regular tab bar"
+      );
+      Assert.deepEqual(
+        TabStacks.stackTabs(parent),
+        [parent, nested],
+        "The nested folder stays in the stack"
+      );
 
-    await TestUtils.waitForCondition(
-      () =>
-        !TabStacks.stackId(child1) &&
-        container.querySelectorAll(".tab-stack-tab").length == 2,
-      "child1 was unstacked and removed from the stack bar"
-    );
-
-    Assert.ok(!TabStacks.stackId(child1), "child1 has no stack ID");
-    Assert.notEqual(
-      getComputedStyle(child1).display,
-      "none",
-      "child1 is now visible in the regular tab bar"
-    );
-    Assert.deepEqual(
-      TabStacks.stackTabs(parent),
-      [parent, child2],
-      "Remaining stack tabs are parent and child2"
-    );
-
-    // 2. Drag parent from the stack bar into the regular tab bar
-    // Since only child2 remains, the whole stack dissolves
-    buttons = container.querySelectorAll(".tab-stack-tab");
-    let parentButton = buttons[0];
-    let child1Rect = child1.getBoundingClientRect();
-
-    TabStacks._draggedStackTab = parent;
-    EventUtils.synthesizeDrop(
-      parentButton,
-      child1,
-      [[{ type: "application/x-moz-tabbrowser-tab", data: parent }]],
-      "move",
-      window,
-      window,
-      {
-        clientX: child1Rect.right + 5,
-        clientY: child1Rect.top + child1Rect.height / 2,
-      }
-    );
-
-    await TestUtils.waitForCondition(
-      () => bar.hidden && !TabStacks.stackId(parent) && !TabStacks.stackId(child2),
-      "Stack dissolved completely after moving parent tab outside stack"
-    );
-
-    Assert.ok(!TabStacks.stackId(parent), "parent is unstacked");
-    Assert.ok(!TabStacks.stackId(child2), "child2 is unstacked");
-    Assert.ok(bar.hidden, "The stack bar is now hidden");
+      // 2. Drag the nested folder out; its tabs come with it.
+      dragOut(container.querySelectorAll(".tab-stack-tab")[1], nested, child);
+      await TestUtils.waitForCondition(
+        () => !TabStacks.isChild(nested),
+        "The nested folder left its parent"
+      );
+      Assert.equal(
+        TabStacks.parent(nestedChild),
+        nested,
+        "The nested folder keeps its tabs"
+      );
+      Assert.deepEqual(
+        inTabOrder(tabs),
+        [parent, child, nested, nestedChild],
+        "The nested folder's tabs move together after the drop target"
+      );
+      Assert.ok(
+        nested.hasAttribute("stack-folder"),
+        "The nested folder is now a folder in the regular tab bar"
+      );
+      Assert.ok(bar.hidden, "The emptied folder no longer has a stack bar");
+    });
   } finally {
-    TabStacks._isDraggingTab = false;
-    TabStacks._mouseDownOnTab = false;
-    TabStacks._draggedStackTab = null;
-    TabStacks._draggedExternalTab = null;
-    if (originalOrientation) {
-      gBrowser.tabContainer.setAttribute("orient", originalOrientation);
-    } else {
-      gBrowser.tabContainer.removeAttribute("orient");
-    }
+    removeTabs(tabs);
   }
-
-  BrowserTestUtils.removeTab(child2);
-  BrowserTestUtils.removeTab(child1);
-  BrowserTestUtils.removeTab(parent);
 });
 
 add_task(async function test_drag_stack_in_regular_tabbar() {
@@ -774,8 +824,8 @@ add_task(async function test_drag_stack_in_regular_tabbar() {
       "Dragging a stack in the main tab bar moves all of its tabs after the target stack"
     );
     Assert.equal(
-      TabStacks.stackId(first),
-      TabStacks.stackId(firstChild),
+      TabStacks.parent(firstChild),
+      first,
       "The moved tabs remain in their stack"
     );
 
@@ -813,43 +863,45 @@ add_task(async function test_drag_stack_in_regular_tabbar() {
 });
 
 add_task(async function test_stack_multiselected_tabs() {
-  let tab1 = BrowserTestUtils.addTab(gBrowser, "about:blank");
-  let tab2 = BrowserTestUtils.addTab(gBrowser, "about:robots");
-  let tab3 = BrowserTestUtils.addTab(gBrowser, "about:mozilla");
+  let tabs = addTabs("about:blank", "about:robots", "about:mozilla");
+  let [tab1, tab2, tab3] = tabs;
 
-  gBrowser.selectedTab = tab1;
-  gBrowser.addToMultiSelectedTabs(tab2);
-  gBrowser.addToMultiSelectedTabs(tab3);
+  try {
+    gBrowser.selectedTab = tab1;
+    for (let tab of tabs) {
+      gBrowser.addToMultiSelectedTabs(tab);
+    }
+    Assert.equal(
+      gBrowser.multiSelectedTabsCount,
+      3,
+      "Three tabs are multiselected"
+    );
 
-  Assert.equal(gBrowser.multiSelectedTabsCount, 3, "Three tabs are multiselected");
+    TabStacks.stackSelectedTabs(tabs);
+    Assert.ok(TabStacks.isParent(tab1), "The selected tab holds the stack");
+    Assert.equal(TabStacks.parent(tab2), tab1, "Second tab is in the stack");
+    Assert.equal(TabStacks.parent(tab3), tab1, "Third tab is in the stack");
+    Assert.ok(tab2.hasAttribute("stack-child"), "Second tab is child");
+    Assert.ok(tab3.hasAttribute("stack-child"), "Third tab is child");
+    Assert.equal(
+      gBrowser.multiSelectedTabsCount,
+      0,
+      "Multiselection cleared after stacking"
+    );
+    Assert.deepEqual(inTabOrder(tabs), tabs, "The stack's tabs are contiguous");
+    Assert.equal(
+      gBrowser.tabs.indexOf(tab3),
+      gBrowser.tabs.indexOf(tab1) + 2,
+      "Nothing sits between the stacked tabs"
+    );
 
-  TabStacks.stackSelectedTabs([tab1, tab2, tab3]);
-
-  let stackId = TabStacks.stackId(tab1);
-  Assert.ok(stackId, "First tab has a stack ID");
-  Assert.equal(TabStacks.stackId(tab2), stackId, "Second tab shares the stack ID");
-  Assert.equal(TabStacks.stackId(tab3), stackId, "Third tab shares the stack ID");
-
-  Assert.ok(tab1.hasAttribute("stack-current"), "First tab is lead/parent");
-  Assert.ok(tab2.hasAttribute("stack-child"), "Second tab is child");
-  Assert.ok(tab3.hasAttribute("stack-child"), "Third tab is child");
-  Assert.equal(gBrowser.multiSelectedTabsCount, 0, "Multiselection cleared after stacking");
-
-  // Verify contiguous order
-  let idx1 = gBrowser.tabs.indexOf(tab1);
-  let idx2 = gBrowser.tabs.indexOf(tab2);
-  let idx3 = gBrowser.tabs.indexOf(tab3);
-  Assert.equal(idx2, idx1 + 1, "Tab 2 is immediately after Tab 1");
-  Assert.equal(idx3, idx2 + 1, "Tab 3 is immediately after Tab 2");
-
-  TabStacks.unstackSelectedTabs([tab1, tab2, tab3]);
-  Assert.ok(!TabStacks.stackId(tab1), "Tab 1 is unstacked");
-  Assert.ok(!TabStacks.stackId(tab2), "Tab 2 is unstacked");
-  Assert.ok(!TabStacks.stackId(tab3), "Tab 3 is unstacked");
-
-  BrowserTestUtils.removeTab(tab3);
-  BrowserTestUtils.removeTab(tab2);
-  BrowserTestUtils.removeTab(tab1);
+    TabStacks.unstackSelectedTabs(tabs);
+    for (let tab of tabs) {
+      Assert.ok(!TabStacks.isStacked(tab), "Tab is unstacked");
+    }
+  } finally {
+    removeTabs(tabs);
+  }
 });
 
 add_task(async function test_multiselect_stack_context_menu() {
@@ -867,8 +919,14 @@ add_task(async function test_multiselect_stack_context_menu() {
   gBrowser.selectedTab = tab1;
   TabStacks.updateMenu();
 
-  Assert.ok(!stackUnderActive.hidden, "Stack Under Active Tab is visible for single unstacked non-active tab");
-  Assert.ok(stackSelected.hidden, "Stack Selected Tabs is hidden for single tab");
+  Assert.ok(
+    !stackUnderActive.hidden,
+    "Stack Under Active Tab is visible for single unstacked non-active tab"
+  );
+  Assert.ok(
+    stackSelected.hidden,
+    "Stack Selected Tabs is hidden for single tab"
+  );
 
   // 2. Multiselected context menu (unstacked)
   TabContextMenu.contextTab = tab2;
@@ -876,9 +934,22 @@ add_task(async function test_multiselect_stack_context_menu() {
   TabContextMenu.contextTabs = [tab1, tab2];
   TabStacks.updateMenu();
 
-  Assert.ok(stackUnderActive.hidden, "Stack Under Active Tab is hidden when tabs are multiselected");
-  Assert.ok(!stackSelected.hidden, "Stack Selected Tabs is visible when tabs are multiselected");
-  Assert.ok(unstackSelected.hidden, "Unstack Selected Tabs is hidden when none are stacked");
+  Assert.ok(
+    stackUnderActive.hidden,
+    "Stack Under Active Tab is hidden when tabs are multiselected"
+  );
+  Assert.ok(
+    !stackSelected.hidden,
+    "Stack Selected Tabs is visible when tabs are multiselected"
+  );
+  Assert.ok(
+    unstackSelected.hidden,
+    "Unstack Selected Tabs is hidden when none are stacked"
+  );
+  Assert.ok(
+    unstack.hidden,
+    "Unstack Tab is hidden when tabs are multiselected"
+  );
 
   // 3. Stack them and check menu again
   TabStacks.stackSelectedTabs([tab1, tab2]);
@@ -887,13 +958,19 @@ add_task(async function test_multiselect_stack_context_menu() {
   TabContextMenu.contextTabs = [tab1, tab2];
   TabStacks.updateMenu();
 
-  Assert.ok(stackSelected.hidden, "Stack Selected Tabs is hidden when all selected tabs are already in the stack");
-  Assert.ok(!unstackSelected.hidden, "Unstack Selected Tabs is visible when selected tabs are in a stack");
+  Assert.ok(
+    stackSelected.hidden,
+    "Stack Selected Tabs is hidden when all selected tabs are already in the stack"
+  );
+  Assert.ok(
+    !unstackSelected.hidden,
+    "Unstack Selected Tabs is visible when selected tabs are in a stack"
+  );
 
   // 4. Unstack via context menu command
   TabStacks.unstackSelectedTabs([tab1, tab2]);
-  Assert.ok(!TabStacks.stackId(tab1), "Tab 1 unstacked");
-  Assert.ok(!TabStacks.stackId(tab2), "Tab 2 unstacked");
+  Assert.ok(!TabStacks.isStacked(tab1), "Tab 1 unstacked");
+  Assert.ok(!TabStacks.isStacked(tab2), "Tab 2 unstacked");
 
   BrowserTestUtils.removeTab(tab2);
   BrowserTestUtils.removeTab(tab1);
