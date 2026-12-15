@@ -9,7 +9,7 @@
   #navigator-toolbox {
     backdrop-filter: blur(20px) !important;
   }
-  #TabsToolbar, #tab-stack-bars, #nav-bar {
+  #simple-titlebar, #TabsToolbar, #tab-stack-bars, #nav-bar {
     background-color: color-mix(in srgb, #1e2235 var(--simple-toolbar-opacity, var(--toolbar-opacity, 55%)), transparent) !important;
     background-image: none !important;
   }

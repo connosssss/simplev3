@@ -1,0 +1,48 @@
+/* Dedicated title bar showing the selected tab's name */
+
+#simple-titlebar {
+  position: relative;
+  min-height: 32px;
+  align-items: stretch;
+  background-color: #1e2235;
+  background-image: none;
+
+  :root:not([customtitlebar]) &,
+  :root:is([inFullscreen], [popup-window], [taskbartab], [mini-window]) & {
+    display: none;
+  }
+
+  > .titlebar-buttonbox-container {
+    margin-inline-start: auto;
+  }
+}
+
+#simple-titlebar-label {
+  position: absolute;
+  top: 50%;
+  inset-inline: 160px;
+  transform: translateY(-50%);
+  text-align: center;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+/* The window buttons live in the title bar, so drop them from the rows below */
+:root[customtitlebar]:not([inFullscreen], [popup-window], [taskbartab], [mini-window])
+  #navigator-toolbox
+  > :is(#TabsToolbar, #nav-bar)
+  > :is(.titlebar-buttonbox-container, .titlebar-spacer) {
+  display: none !important;
+}
+
+#toolbar-menubar:not([autohide], [collapsed]) ~ #simple-titlebar > .titlebar-buttonbox-container {
+  display: none;
+}
+
+#toolbar-menubar[autohide]:not([inactive]) ~ #simple-titlebar > .titlebar-buttonbox-container {
+  visibility: hidden;
+}

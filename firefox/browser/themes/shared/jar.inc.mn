@@ -27,6 +27,7 @@
   skin/classic/browser/theme/viewport-canvas.css               (../shared/theme/viewport-canvas.css)
   skin/classic/browser/theme/tabbar.css                        (../shared/theme/tabbar.css)
   skin/classic/browser/theme/transparent-toolbar.css           (../shared/theme/transparent-toolbar.css)
+  skin/classic/browser/theme/titlebar.css                      (../shared/theme/titlebar.css)
   skin/classic/browser/formautofill-notification.css           (../shared/formautofill-notification.css)
   skin/classic/browser/identity-credential-notification.css    (../shared/identity-credential-notification.css)
   skin/classic/browser/menupanel.css                           (../shared/menupanel.css)
