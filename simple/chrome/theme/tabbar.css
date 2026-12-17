@@ -1,3 +1,10 @@
+/* Slimmer horizontal tab strip (defaults are 32px tabs with 6px margins) */
+@media not -moz-pref("sidebar.verticalTabs") {
+  :root:not([uidensity]) {
+    --tab-min-height: 30px;
+    --tab-margin-block: 4px;
+  }
+}
 
 
 #tab-stack-bars {

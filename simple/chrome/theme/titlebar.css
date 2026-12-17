@@ -2,7 +2,7 @@
 
 #simple-titlebar {
   position: relative;
-  min-height: 32px;
+  min-height: 24px;
   align-items: stretch;
   background-color: #1e2235;
   background-image: none;
@@ -14,6 +14,11 @@
 
   > .titlebar-buttonbox-container {
     margin-inline-start: auto;
+  }
+
+  /* The default 8px padding would hold the bar open at 26px */
+  .titlebar-button {
+    padding-block: 7px;
   }
 }
 
