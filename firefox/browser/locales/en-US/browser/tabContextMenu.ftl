@@ -65,15 +65,15 @@ close-other-tabs =
 tab-context-unload-n-tabs =
     .label =
         { $tabCount ->
-            [1] Unload Tab
-           *[other] Unload { $tabCount } Tabs
+            [1] Hibernate Tab
+           *[other] Hibernate { $tabCount } Tabs
         }
-    .accesskey = U
+    .accesskey = T
 
-# Context menu option, alternate label for unloading the content of 1 or more tabs to reduce memory usage
+# Context menu option, alternate label for hibernating (unloading the content of) 1 or more tabs to reduce memory usage
 tab-context-unload-tabs =
-    .label = Unload
-    .accesskey = U
+    .label = Hibernate
+    .accesskey = T
 reload-tabs =
     .label = Reload Tabs
     .accesskey = R
