@@ -120,32 +120,11 @@ document.addEventListener(
           });
           break;
         case "context_StackUnderActive":
-          if (TabContextMenu.multiselected) {
-            TabStacks.stackSelectedTabs(TabContextMenu.contextTabs);
-          } else if (
-            TabContextMenu.contextTab == gBrowser.selectedTab &&
-            TabStacks.isChild(TabContextMenu.contextTab)
-          ) {
-            TabStacks.openTabInStack(TabContextMenu.contextTab);
-          } else {
-            TabStacks.stack(TabContextMenu.contextTab, gBrowser.selectedTab);
-          }
-          break;
         case "context_StackSelectedTabs":
-          TabStacks.stackSelectedTabs(TabContextMenu.contextTabs);
-          break;
         case "context_Unstack":
-          if (TabContextMenu.multiselected) {
-            TabStacks.unstackSelectedTabs(TabContextMenu.contextTabs);
-          } else {
-            TabStacks.unstack(TabContextMenu.contextTab);
-          }
-          break;
         case "context_UnstackSelectedTabs":
-          TabStacks.unstackSelectedTabs(TabContextMenu.contextTabs);
-          break;
         case "context_ToggleStack":
-          TabStacks.toggle(TabContextMenu.contextTab);
+          TabStacks.doMenuCommand(event.target.id);
           break;
         case "context_neverAutoHibernate":
           TabContextMenu.setContextTabsAutoDiscardable(false);

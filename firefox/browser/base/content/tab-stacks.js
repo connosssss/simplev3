@@ -4,13 +4,29 @@
 
 "use strict";
 
+/**
+ * Tab stacks are folders of tabs. A stack has its own ID and every tab in it
+ * is an equal member. Stacks can hold other stacks.
+ *
+ * Each tab stores the IDs of the stacks it is in, outermost first, so the
+ * stack tree is rebuilt from the tabs alone. A stack's name and collapsed
+ * state are copied onto every tab in it, so they survive session restore,
+ * closing tabs and moving tabs around.
+ *
+ * The tabs of a stack, nested stacks included, are kept next to each other
+ * in the tab strip.
+ *
+ * An "item" is either a tab, `{ tab }`, or a whole stack, `{ stackId }`.
+ */
 var TabStacks = {
-  STACK_KEY: "tab-stack",
-  PARENT_KEY: "tab-stack.parent",
-  TAB_ID_KEY: "tab-stack.id",
-  COLLAPSED_KEY: "tab-stack.collapsed",
-  LAST_SELECTED_KEY: "tab-stack.last-selected",
-  NAME_KEY: "tab-stack.name",
+  PATH_KEY: "tab-stack.path",
+  META_KEY: "tab-stack.meta",
+  LEGACY_STACK_KEY: "tab-stack",
+  LEGACY_PARENT_KEY: "tab-stack.parent",
+  LEGACY_TAB_ID_KEY: "tab-stack.id",
+  LEGACY_COLLAPSED_KEY: "tab-stack.collapsed",
+  LEGACY_LAST_SELECTED_KEY: "tab-stack.last-selected",
+  LEGACY_NAME_KEY: "tab-stack.name",
   TAB_DROP_TYPE: "application/x-moz-tabbrowser-tab",
 
   get SessionStore() {
@@ -22,10 +38,12 @@ var TabStacks = {
       return;
     }
     this._initialized = true;
-    this._lastSelectedTabs = new Map();
     this._removeListeners = [];
-    this.migrateLegacyStacks();
+    this._mutationDepth = 0;
+    this._touched = null;
+    this._pendingNormalize = new Set();
     this.menu = document.getElementById("tabContextMenu");
+    this.migrateLegacyStacks();
 
     let listen = (target, type, handler, capture = false) => {
       let bound = handler.bind(this);
@@ -38,7 +56,7 @@ var TabStacks = {
     listen(tabContainer, "TabOpen", this._onTabOpen);
     listen(tabContainer, "TabClose", this._onTabClose);
     listen(tabContainer, "TabSelect", this._onTabSelect);
-    // Main tab-bar drags keep a stack together; the stack bar can pull out one tab.
+    listen(tabContainer, "TabPinned", this._onTabPinned);
     listen(tabContainer, "TabMove", this.refresh);
     listen(tabContainer, "TabAttrModified", this._onTabAttrModified);
     listen(tabContainer, "mousedown", this._onTabMouseDown, true);
@@ -50,6 +68,7 @@ var TabStacks = {
     listen(window, "mouseup", this._onTabMouseUp, true);
     listen(window, "dragstart", this._onDragStart, true);
     listen(window, "dragend", this._onDragEnd, true);
+    listen(window, "SSWindowRestored", this.sessionRestored);
     listen(this.menu, "popupshowing", this._onPopupShowing);
     this.refresh();
   },
@@ -65,51 +84,85 @@ var TabStacks = {
     this._initialized = false;
   },
 
+  sessionRestored() {
+    this.migrateLegacyStacks();
+    this.refresh();
+  },
+
   _onTabOpen(event) {
-    let forcedParent = this._newTabParent;
-    this._newTabParent = null;
-    if (forcedParent) {
-      this.stack(event.target, forcedParent);
-    } else if (event.target.openerTab) {
-      this.addToSourceStack(event.target, event.target.openerTab);
+    let tab = event.target;
+    let callback = this._onNextTabOpen;
+    this._onNextTabOpen = null;
+    if (callback) {
+      this._mutate(() => callback(tab));
+      return;
     }
+
+    let source = tab.openerTab;
+    if (
+      source &&
+      source != tab &&
+      !tab.pinned &&
+      !source.closing &&
+      source.ownerGlobal == window
+    ) {
+      let sourcePath = this.pathOf(source);
+      if (sourcePath.length && !this.pathOf(tab).length) {
+        this._mutate(() => {
+          this._setPath(tab, sourcePath, this._captureMeta(sourcePath));
+          this._touch(sourcePath);
+          this._repairPlacement(tab, true);
+        });
+        return;
+      }
+    }
+
+    // Session restore fills in a reopened tab's stack after TabOpen.
+    queueMicrotask(() => {
+      if (this._initialized && !tab.closing && tab.isConnected) {
+        this._mutate(() => this._repairPlacement(tab));
+      }
+    });
     this.refresh();
   },
 
   _onTabClose(event) {
-    this.promoteNextStackTab(event.target);
+    // The tabs closing together are all marked as closing before the stacks
+    // they leave are checked, so closing a whole stack doesn't ungroup it
+    // tab by tab.
+    for (let id of this._readPath(event.target)) {
+      this._pendingNormalize.add(id);
+    }
+    if (!this._normalizeQueued) {
+      this._normalizeQueued = true;
+      queueMicrotask(() => {
+        this._normalizeQueued = false;
+        let ids = [...this._pendingNormalize];
+        this._pendingNormalize.clear();
+        if (this._initialized && ids.length) {
+          this._mutate(() => this._touch(ids));
+        }
+      });
+    }
     this.refresh();
   },
 
-  _onTabSelect(event) {
+  _onTabPinned(event) {
     let tab = event.target;
-    let root = this.isStacked(tab) ? this.topLevelTab(tab) : null;
+    let path = this._readPath(tab, true);
+    if (path.length) {
+      this._mutate(() => {
+        this._touch(path);
+        this._setPath(tab, []);
+      });
+    }
+  },
 
-    if (root && !this._selectingStackRoot) {
-      if (tab == root) {
-        let lastSelected = this.lastSelectedStackTab(root);
-        if (lastSelected && lastSelected != root) {
-          gBrowser.selectedTab = lastSelected;
-          return;
-        }
-      }
-      this.rememberStackTab(root, tab);
-    }
-    if (this.isParent(tab)) {
-      this.rememberStackTab(tab, tab);
-    }
-
-    let child = tab;
-    for (let parent = this.parent(child); parent; parent = this.parent(child)) {
-      if (parent != root) {
-        this.rememberStackTab(parent, child);
-      }
-      child = parent;
-    }
+  _onTabSelect(event) {
     if (this._isDraggingTab || this._mouseDownOnTab) {
       return;
     }
-    this.expandStack(tab);
+    this.expandStack(event.target);
     this.refresh();
   },
 
@@ -143,8 +196,7 @@ var TabStacks = {
     }
   },
 
-  // Clicking the X on a stack closes every tab in that stack, not just
-  // the tab that represents it.
+  // The X on a folder closes every tab in that stack.
   _onTabCloseClick(event) {
     if (event.button !== 0 || event.detail > 1) {
       return;
@@ -158,38 +210,36 @@ var TabStacks = {
       return;
     }
     let tabsToClose = tab.multiselected ? gBrowser.selectedTabs : [tab];
-    if (!tabsToClose.some(candidate => this.isParent(candidate))) {
+    if (!tabsToClose.some(candidate => candidate.stackFolderId)) {
       return;
     }
     event.preventDefault();
     event.stopPropagation();
-    this.closeStacks(tabsToClose);
+    this.closeItems(
+      tabsToClose.map(candidate => this._visibleItemOf(candidate))
+    );
     // Same double-click protection Firefox applies after a normal close.
     gBrowser.tabContainer._blockDblClick = true;
   },
 
   _onTabDblClick(event) {
-    if (
-      event.button !== 0 ||
-      event.target.closest(".tab-close-button") ||
-      !this._isHorizontal()
-    ) {
+    if (event.button !== 0 || event.target.closest(".tab-close-button")) {
       return;
     }
     let tab = event.target.closest("tab, .tabbrowser-tab");
-    if (!tab || !this.isStacked(tab) || tab !== this.topLevelTab(tab)) {
+    if (!tab?.stackFolderId) {
       return;
     }
     event.preventDefault();
     event.stopPropagation();
-    this.startRenameStack(tab, tab);
+    this.startRenameStack(tab.stackFolderId, tab);
   },
 
   _onDragStart(event) {
     this._mouseDownOnTab = false;
     let tab = event.target?.closest?.("tab, .tabbrowser-tab");
     let stackTab = event.target?.closest?.(".tab-stack-tab");
-    if (this._draggedStackTab || tab || stackTab) {
+    if (this._draggedItem || tab || stackTab) {
       this._isDraggingTab = true;
     }
     if (tab && !stackTab) {
@@ -204,24 +254,49 @@ var TabStacks = {
     this.refresh();
   },
 
+  _stripTabAt(event) {
+    return event.target?.closest?.("tab, .tabbrowser-tab") || null;
+  },
+
+  _shouldHandleStripDrag(item, targetTab) {
+    return (
+      !!this._draggedItem ||
+      !!item.stackId ||
+      this.isStacked(item.tab) ||
+      (!!targetTab && this.isStacked(targetTab))
+    );
+  },
+
+  _stripDropTarget(event) {
+    let element = this._stripTabAt(event);
+    if (!element) {
+      let lastTab = this.tabs().findLast(tab => !tab.pinned);
+      return lastTab
+        ? { target: this._visibleItemOf(lastTab), zone: "after", element: null }
+        : null;
+    }
+    let target = this._visibleItemOf(element);
+    let zone = this._dropZone(
+      event,
+      element,
+      !!target.stackId,
+      this._isVertical()
+    );
+    return { target, zone, element };
+  },
+
   _onTabStripDragOver(event) {
     if (!this.isTabDrag(event)) {
       return;
     }
-    let draggedTab = this.getDraggedTab(event);
-    let targetTab = event.target.closest("tab, .tabbrowser-tab");
-    if (
-      !this._draggedStackTab &&
-      (!draggedTab ||
-        (!this.isStacked(draggedTab) &&
-          !(targetTab && this.isStacked(targetTab))))
-    ) {
+    let item = this.getDraggedItem(event);
+    if (!item || !this._shouldHandleStripDrag(item, this._stripTabAt(event))) {
       return;
     }
     event.preventDefault();
     event.stopPropagation();
     event.dataTransfer.dropEffect = "move";
-    this._updateTabStripDropIndicator(event);
+    this._updateTabStripDropIndicator(event, this._stripDropTarget(event));
   },
 
   _onTabStripDragLeave(event) {
@@ -237,44 +312,18 @@ var TabStacks = {
     if (!this.isTabDrag(event)) {
       return;
     }
-    let draggedTab = this.getDraggedTab(event);
-    let targetTab =
-      event.target.closest("tab, .tabbrowser-tab") ||
-      gBrowser.visibleTabs.at(-1);
-    if (
-      !draggedTab ||
-      (!this._draggedStackTab &&
-        !this.isStacked(draggedTab) &&
-        !(targetTab && this.isStacked(targetTab)))
-    ) {
+    let item = this.getDraggedItem(event);
+    if (!item || !this._shouldHandleStripDrag(item, this._stripTabAt(event))) {
       return;
     }
     event.preventDefault();
     event.stopPropagation();
     this._clearTabStripDropIndicator();
 
-    let dropBefore =
-      targetTab &&
-      targetTab !== draggedTab &&
-      this._isDropBefore(event, targetTab, this._isVertical());
-
-    if (!this._draggedStackTab && this.isStacked(draggedTab)) {
-      this.moveStack(draggedTab, targetTab, dropBefore);
-    } else {
-      this.setStack(draggedTab, "");
-      this.SessionStore.deleteCustomTabValue(draggedTab, this.COLLAPSED_KEY);
-      // A nested stack leaves its parent together with the tabs inside it.
-      let movingTabs = this.subtree(draggedTab);
-      if (targetTab && !movingTabs.includes(targetTab)) {
-        let targetTabs = this.subtree(targetTab);
-        if (dropBefore) {
-          gBrowser.moveTabsBefore(movingTabs, targetTabs[0]);
-        } else {
-          gBrowser.moveTabsAfter(movingTabs, targetTabs.at(-1));
-        }
-      }
+    let drop = this._stripDropTarget(event);
+    if (drop) {
+      this.dropItem(item, drop.target, drop.zone);
     }
-
     this._resetDragState();
     this.refresh();
   },
@@ -287,15 +336,26 @@ var TabStacks = {
     return gBrowser.tabContainer.getAttribute("orient") == "vertical";
   },
 
-  _isDropBefore(event, element, vertical = false) {
+  /**
+   * @returns {"before"|"after"|"into"} Where a drop lands relative to element.
+   *   The middle of a folder drops into it.
+   */
+  _dropZone(event, element, allowInto, vertical = false) {
     let rect = element.getBoundingClientRect();
-    return vertical
-      ? event.clientY < rect.top + rect.height / 2
-      : event.clientX < rect.left + rect.width / 2;
+    let fraction = vertical
+      ? (event.clientY - rect.top) / rect.height
+      : (event.clientX - rect.left) / rect.width;
+    if (allowInto) {
+      if (fraction < 0.25) {
+        return "before";
+      }
+      return fraction > 0.75 ? "after" : "into";
+    }
+    return fraction < 0.5 ? "before" : "after";
   },
 
   _resetDragState() {
-    this._draggedStackTab = null;
+    this._draggedItem = null;
     this._draggedExternalTab = null;
     this._isDraggingTab = false;
     this._mouseDownOnTab = false;
@@ -305,6 +365,7 @@ var TabStacks = {
     for (let button of scope.querySelectorAll(".tab-stack-tab")) {
       button.removeAttribute("stack-drop-before");
       button.removeAttribute("stack-drop-after");
+      button.removeAttribute("stack-drop-into");
       if (includeDragging) {
         button.removeAttribute("stack-dragging");
       }
@@ -316,34 +377,40 @@ var TabStacks = {
     if (indicator) {
       indicator.hidden = true;
     }
+    for (let tab of gBrowser.tabContainer.querySelectorAll(
+      "[stack-drop-into]"
+    )) {
+      tab.removeAttribute("stack-drop-into");
+    }
   },
 
-  _updateTabStripDropIndicator(event) {
+  _updateTabStripDropIndicator(event, drop) {
     let indicator = gBrowser.tabContainer._tabDropIndicator;
     let arrowScrollbox = gBrowser.tabContainer.arrowScrollbox;
-    if (!indicator || !arrowScrollbox) {
+    this._clearTabStripDropIndicator();
+    if (!drop || !indicator || !arrowScrollbox) {
+      return;
+    }
+    if (drop.zone == "into") {
+      drop.element.toggleAttribute("stack-drop-into", true);
       return;
     }
 
     let isVertical = this._isVertical();
     let rect = arrowScrollbox.getBoundingClientRect();
-    let targetTab = event.target.closest("tab, .tabbrowser-tab");
+    let edgeTab =
+      drop.element ||
+      this.tabs().findLast(
+        tab => !tab.pinned && getComputedStyle(tab).display != "none"
+      );
     let edge = 0;
-    if (targetTab) {
-      let tabRect = targetTab.getBoundingClientRect();
-      let dropBefore = this._isDropBefore(event, targetTab, isVertical);
+    if (edgeTab) {
+      let tabRect = edgeTab.getBoundingClientRect();
+      let before = drop.zone == "before";
       if (isVertical) {
-        edge = (dropBefore ? tabRect.top : tabRect.bottom) - rect.top;
+        edge = (before ? tabRect.top : tabRect.bottom) - rect.top;
       } else {
-        edge = (dropBefore ? tabRect.left : tabRect.right) - rect.left;
-      }
-    } else {
-      let lastTab = gBrowser.visibleTabs.at(-1);
-      if (lastTab) {
-        let lastRect = lastTab.getBoundingClientRect();
-        edge = isVertical
-          ? lastRect.bottom - rect.top
-          : lastRect.right - rect.left;
+        edge = (before ? tabRect.left : tabRect.right) - rect.left;
       }
     }
 
@@ -354,54 +421,141 @@ var TabStacks = {
   },
 
   isTabDrag(event) {
-    if (this._draggedStackTab || this._draggedExternalTab) {
+    if (this._draggedItem || this._draggedExternalTab) {
       return true;
     }
     return !!event?.dataTransfer?.types?.includes(this.TAB_DROP_TYPE);
   },
 
-  getDraggedTab(event) {
-    if (this._draggedStackTab || this._draggedExternalTab) {
-      return this._draggedStackTab || this._draggedExternalTab;
+  getDraggedItem(event) {
+    if (this._draggedItem) {
+      return this._draggedItem;
     }
-    try {
-      return event?.dataTransfer?.mozGetDataAt(this.TAB_DROP_TYPE, 0) || null;
-    } catch (e) {
+    let tab = this._draggedExternalTab;
+    if (!tab) {
+      try {
+        tab = event?.dataTransfer?.mozGetDataAt(this.TAB_DROP_TYPE, 0) || null;
+      } catch (e) {
+        tab = null;
+      }
+    }
+    if (!tab || tab.ownerGlobal != window || tab.closing || tab.pinned) {
       return null;
     }
+    return this._visibleItemOf(tab);
   },
 
   tabs() {
     return [...gBrowser.tabs].filter(tab => !tab.closing);
   },
 
+  _newStackId() {
+    return Services.uuid.generateUUID().toString();
+  },
+
+  _readPath(tab, includePinned = false) {
+    if (!includePinned && tab.pinned) {
+      return [];
+    }
+    let value = this.SessionStore.getCustomTabValue(tab, this.PATH_KEY);
+    return value ? [...new Set(value.split("/").filter(Boolean))] : [];
+  },
+
+  _readMeta(tab) {
+    let value = this.SessionStore.getCustomTabValue(tab, this.META_KEY);
+    if (!value) {
+      return {};
+    }
+    try {
+      let meta = JSON.parse(value);
+      return meta && typeof meta == "object" ? meta : {};
+    } catch (e) {
+      return {};
+    }
+  },
+
+  _writeMeta(tab, meta) {
+    if (Object.keys(meta).length) {
+      this.SessionStore.setCustomTabValue(
+        tab,
+        this.META_KEY,
+        JSON.stringify(meta)
+      );
+    } else {
+      this.SessionStore.deleteCustomTabValue(tab, this.META_KEY);
+    }
+  },
+
+  /**
+   * Puts a tab in the stacks of path, outermost first. Only the stack data of
+   * those stacks stays on the tab.
+   *
+   * @param {MozTabbrowserTab} tab
+   * @param {string[]} path
+   * @param {Map<string, object>} [metas] Stack data to copy onto the tab,
+   *   by stack ID. Stacks missing from it keep the data the tab already has.
+   */
+  _setPath(tab, path, metas = null) {
+    if (path.length) {
+      this.SessionStore.setCustomTabValue(tab, this.PATH_KEY, path.join("/"));
+    } else {
+      this.SessionStore.deleteCustomTabValue(tab, this.PATH_KEY);
+    }
+    let oldMeta = this._readMeta(tab);
+    let meta = {};
+    for (let id of path) {
+      let entry = metas?.get(id) || oldMeta[id];
+      if (entry && Object.keys(entry).length) {
+        meta[id] = entry;
+      }
+    }
+    this._writeMeta(tab, meta);
+  },
+
+  _buildIndex() {
+    let tabs = this.tabs();
+    let order = new Map();
+    let paths = new Map();
+    let stacks = new Map();
+    tabs.forEach((tab, index) => {
+      order.set(tab, index);
+      let path = this._readPath(tab);
+      paths.set(tab, path);
+      path.forEach((id, depth) => {
+        let stack = stacks.get(id);
+        if (!stack) {
+          stack = {
+            id,
+            parentId: depth ? path[depth - 1] : null,
+            depth,
+            tabs: [],
+            directTabs: [],
+            children: [],
+          };
+          stacks.set(id, stack);
+          if (stack.parentId) {
+            stacks.get(stack.parentId).children.push(id);
+          }
+        }
+        stack.tabs.push(tab);
+        if (depth == path.length - 1) {
+          stack.directTabs.push(tab);
+        }
+      });
+    });
+    return { tabs, order, paths, stacks, metas: new Map() };
+  },
+
   /**
    * Runs callback with a lookup table of the stack tree, so that the many
-   * parent/child lookups made while rendering don't each scan every tab.
-   * The tree must not change while the callback runs.
+   * lookups made while rendering don't each scan every tab. The stacks must
+   * not change while the callback runs.
    */
   _withIndex(callback) {
     if (this._index) {
       return callback();
     }
-    let tabs = this.tabs();
-    let byId = new Map();
-    let order = new Map();
-    let childrenOf = new Map();
-    tabs.forEach((tab, index) => {
-      byId.set(this.tabId(tab), tab);
-      order.set(tab, index);
-    });
-    for (let tab of tabs) {
-      let parentId = this.stackId(tab);
-      if (parentId) {
-        if (!childrenOf.has(parentId)) {
-          childrenOf.set(parentId, []);
-        }
-        childrenOf.get(parentId).push(tab);
-      }
-    }
-    this._index = { tabs, byId, order, childrenOf };
+    this._index = this._buildIndex();
     try {
       return callback();
     } finally {
@@ -409,648 +563,874 @@ var TabStacks = {
     }
   },
 
-  _sortByTabOrder(tabs) {
-    let order =
-      this._index?.order ||
-      new Map(this.tabs().map((tab, index) => [tab, index]));
-    return tabs.sort((a, b) => order.get(a) - order.get(b));
-  },
-
-  tabId(tab) {
-    let id = this.SessionStore.getCustomTabValue(tab, this.TAB_ID_KEY);
-    if (!id) {
-      id = Services.uuid.generateUUID().toString();
-      this.SessionStore.setCustomTabValue(tab, this.TAB_ID_KEY, id);
-    }
-    return id;
-  },
-
-  stackId(tab) {
-    return this.SessionStore.getCustomTabValue(tab, this.PARENT_KEY);
-  },
-
-  setStack(tab, parentId) {
-    if (parentId) {
-      this.SessionStore.setCustomTabValue(tab, this.PARENT_KEY, parentId);
-    } else {
-      this.SessionStore.deleteCustomTabValue(tab, this.PARENT_KEY);
-    }
-  },
-
-  parent(tab) {
-    let parentId = this.stackId(tab);
-    if (!parentId) {
-      return null;
-    }
-    if (this._index) {
-      return this._index.byId.get(parentId) || null;
-    }
-    return (
-      this.tabs().find(candidate => this.tabId(candidate) == parentId) || null
-    );
-  },
-
-  children(tab) {
-    let tabId = this.tabId(tab);
-    if (this._index) {
-      return [...(this._index.childrenOf.get(tabId) || [])];
-    }
-    return this.tabs().filter(candidate => this.stackId(candidate) == tabId);
-  },
-
-  subtree(tab) {
-    let tabs = [tab];
-    for (let index = 0; index < tabs.length; index++) {
-      tabs.push(...this.children(tabs[index]));
-    }
-    return this._sortByTabOrder(tabs);
-  },
-
-  isAncestor(ancestor, tab) {
-    for (let parent = this.parent(tab); parent; parent = this.parent(parent)) {
-      if (parent == ancestor) {
-        return true;
-      }
-    }
-    return false;
-  },
-
-  topLevelTab(tab) {
-    for (let parent = this.parent(tab); parent; parent = this.parent(tab)) {
-      tab = parent;
-    }
-    return tab;
-  },
-
-  migrateLegacyStacks() {
-    let stacks = new Map();
-    for (let tab of this.tabs()) {
-      let stackId = this.SessionStore.getCustomTabValue(tab, this.STACK_KEY);
-      if (!stackId) {
-        continue;
-      }
-      if (!stacks.has(stackId)) {
-        stacks.set(stackId, []);
-      }
-      stacks.get(stackId).push(tab);
-    }
-
-    for (let stack of stacks.values()) {
-      let root = stack.find(tab => tab.selected) || stack[0];
-      let collapsed = stack.some(tab => this.isCollapsed(tab));
-      for (let tab of stack) {
-        this.SessionStore.deleteCustomTabValue(tab, this.STACK_KEY);
-        this.SessionStore.deleteCustomTabValue(tab, this.COLLAPSED_KEY);
-        if (tab != root) {
-          this.setStack(tab, this.tabId(root));
-        }
-      }
-      if (collapsed) {
-        this.SessionStore.setCustomTabValue(root, this.COLLAPSED_KEY, "true");
-      }
-    }
-  },
-
-  addToSourceStack(tab, sourceTab) {
-    if (
-      !this.isStacked(sourceTab) ||
-      this.parent(tab) ||
-      tab.pinned ||
-      tab == sourceTab
-    ) {
-      return;
-    }
-    let parent = this.isParent(sourceTab) ? sourceTab : this.parent(sourceTab);
-    this.stack(tab, parent);
-  },
-
-  openTabInStack(parent) {
-    if (!parent || parent.pinned || parent.closing) {
-      return;
-    }
-
-    this._newTabParent = parent;
-    openTrustedLinkIn(BROWSER_NEW_TAB_URL, "tab", {
-      relatedToCurrent: true,
-      inBackground: false,
-      skipTabAnimation: true,
-    });
-  },
-
-  openTabInActiveStack() {
-    let stack = this.activeStackTabs();
-    if (stack.length) {
-      this.openTabInStack(stack[0]);
-    }
-  },
-
-  activeStackTabs() {
-    let selectedStack = this.stackTabs(gBrowser.selectedTab);
-    if (selectedStack.length >= 2 && !this.isCollapsed(selectedStack[0])) {
-      return selectedStack;
-    }
-    return [];
-  },
-
-  stackTabs(tab) {
-    let root = this.isParent(tab) ? tab : this.parent(tab);
-    return root ? [root, ...this.children(root)] : [];
-  },
-
-  stackBarTabs(root) {
-    return this._sortByTabOrder([root, ...this.children(root)]);
-  },
-
-  rememberStackTab(root, tab) {
-    this._lastSelectedTabs.set(this.tabId(root), tab);
-    this.SessionStore.setCustomTabValue(
-      root,
-      this.LAST_SELECTED_KEY,
-      this.tabId(tab)
-    );
-  },
-
-  lastSelectedStackTab(root) {
-    let allTabs = this.subtree(root);
-    let fromMemory = this._lastSelectedTabs.get(this.tabId(root));
-    if (fromMemory && !fromMemory.closing && allTabs.includes(fromMemory)) {
-      return fromMemory;
-    }
-
-    let savedChildId = this.SessionStore.getCustomTabValue(
-      root,
-      this.LAST_SELECTED_KEY
-    );
-    if (savedChildId) {
-      let savedTab = allTabs.find(
-        tab => this.tabId(tab) == savedChildId && !tab.closing
-      );
-      if (savedTab) {
-        this._lastSelectedTabs.set(this.tabId(root), savedTab);
-        return savedTab;
-      }
-    }
-
-    return null;
-  },
-
-  activeStackTab(root) {
-    if (this.isCollapsed(root)) {
-      return root;
-    }
-    let allTabs = this.subtree(root);
-    return (
-      allTabs.find(tab => tab.selected) ||
-      this.lastSelectedStackTab(root) ||
-      root
-    );
-  },
-
-  currentStackTab(stack) {
-    let root = stack[0];
-    let active = this.activeStackTab(this.topLevelTab(root));
-    if (stack.includes(active)) {
-      return active;
-    }
-
-    return (
-      [...stack]
-        .reverse()
-        .find(
-          tab =>
-            tab == gBrowser.selectedTab ||
-            this.isAncestor(tab, gBrowser.selectedTab)
-        ) || root
-    );
-  },
-
-  isParent(tab) {
-    return !!this.children(tab).length;
-  },
-
-  isChild(tab) {
-    return !!this.parent(tab);
-  },
-
-  isStacked(tab) {
-    return this.isParent(tab) || this.isChild(tab);
-  },
-
-  stack(tab, parent) {
-    if (Array.isArray(tab)) {
-      this.stackSelectedTabs(tab);
-      return;
-    }
-    if (
-      !tab ||
-      !parent ||
-      tab == parent ||
-      tab.pinned ||
-      parent.pinned ||
-      this.isAncestor(tab, parent) ||
-      this.parent(tab) == parent
-    ) {
-      return;
-    }
-
-    let movingTabs = this.subtree(tab);
-    let lastParentTab = this.subtree(parent).at(-1);
-    this.setStack(tab, this.tabId(parent));
-    gBrowser.moveTabsAfter(movingTabs, lastParentTab);
-    this.refresh();
-  },
-
-  stackSelectedTabs(tabs) {
-    let validTabs = (tabs || []).filter(
-      tab => tab && !tab.closing && !tab.pinned
-    );
-    if (validTabs.length < 2) {
-      return;
-    }
-
-    let anchor = validTabs.includes(gBrowser.selectedTab)
-      ? gBrowser.selectedTab
-      : validTabs[0];
-    anchor = validTabs.find(
-      tab => tab == anchor || this.isAncestor(tab, anchor)
-    );
-    let roots = validTabs.filter(
-      tab =>
-        !validTabs.some(
-          candidate => candidate != tab && this.isAncestor(candidate, tab)
-        )
-    );
-
-    for (let tab of roots) {
-      if (tab != anchor) {
-        this.stack(tab, anchor);
-      }
-    }
-
-    gBrowser.clearMultiSelectedTabs?.();
-    this.refresh();
-  },
-
-  unstack(tab) {
-    if (Array.isArray(tab)) {
-      this.unstackSelectedTabs(tab);
-      return;
-    }
-    if (this._detachFromStack(tab)) {
-      this.refresh();
-    }
-  },
-
-  unstackSelectedTabs(tabs) {
-    for (let tab of tabs || []) {
-      if (tab && !tab.closing) {
-        this._detachFromStack(tab);
-      }
-    }
-    gBrowser.clearMultiSelectedTabs?.();
-    this.refresh();
+  _idx() {
+    return this._index || this._buildIndex();
   },
 
   /**
-   * Takes a tab out of its stack without refreshing the tab bar.
-   *
-   * @returns {boolean} Whether the tab was in a stack.
+   * @returns {string[]} The IDs of the stacks the tab is in, outermost first.
    */
-  _detachFromStack(tab) {
-    if (!this.isChild(tab)) {
-      return false;
+  pathOf(tab) {
+    if (!tab) {
+      return [];
     }
-    let root = this.topLevelTab(tab);
-    let tabId = this.tabId(tab);
-    this.setStack(tab, "");
-    this.SessionStore.deleteCustomTabValue(tab, this.COLLAPSED_KEY);
-    this.SessionStore.deleteCustomTabValue(tab, this.LAST_SELECTED_KEY);
-    if (
-      this.SessionStore.getCustomTabValue(root, this.LAST_SELECTED_KEY) == tabId
-    ) {
-      this.SessionStore.deleteCustomTabValue(root, this.LAST_SELECTED_KEY);
-      this._lastSelectedTabs.delete(this.tabId(root));
+    return this._index?.paths.get(tab) || this._readPath(tab);
+  },
+
+  stackOf(tab) {
+    return this.pathOf(tab).at(-1) || null;
+  },
+
+  topLevelStackId(tab) {
+    return this.pathOf(tab)[0] || null;
+  },
+
+  isStacked(tab) {
+    return !!tab && this.pathOf(tab).length > 0;
+  },
+
+  stackExists(id) {
+    return !!id && this._idx().stacks.has(id);
+  },
+
+  /**
+   * @returns {MozTabbrowserTab[]} Every tab in the stack, nested stacks
+   *   included, in tab order.
+   */
+  stackTabs(id) {
+    return [...(this._idx().stacks.get(id)?.tabs || [])];
+  },
+
+  directTabs(id) {
+    return [...(this._idx().stacks.get(id)?.directTabs || [])];
+  },
+
+  parentStack(id) {
+    return this._idx().stacks.get(id)?.parentId || null;
+  },
+
+  /**
+   * @returns {string[]} The stack's ancestors, outermost first, then itself.
+   */
+  stackPath(id) {
+    let idx = this._idx();
+    let stack = idx.stacks.get(id);
+    if (!stack) {
+      return [];
+    }
+    return idx.paths.get(stack.tabs[0]).slice(0, stack.depth + 1);
+  },
+
+  stackItems(id) {
+    let idx = this._idx();
+    let stack = idx.stacks.get(id);
+    if (!stack) {
+      return [];
+    }
+    let items = [
+      ...stack.directTabs.map(tab => ({ tab, first: tab })),
+      ...stack.children.map(stackId => ({
+        stackId,
+        first: idx.stacks.get(stackId).tabs[0],
+      })),
+    ];
+    items.sort((a, b) => idx.order.get(a.first) - idx.order.get(b.first));
+    return items.map(({ tab, stackId }) => (tab ? { tab } : { stackId }));
+  },
+
+  _containerOf(item) {
+    if (item.stackId) {
+      return this.stackPath(item.stackId).slice(0, -1);
+    }
+    return this.pathOf(item.tab);
+  },
+
+  _itemTabs(item) {
+    return item.stackId ? this.stackTabs(item.stackId) : [item.tab];
+  },
+
+  _asItem(tabOrItem) {
+    return tabOrItem?.localName == "tab" ? { tab: tabOrItem } : tabOrItem;
+  },
+
+  _sameItem(a, b) {
+    return a.stackId ? a.stackId == b.stackId : !!a.tab && a.tab == b.tab;
+  },
+
+  /**
+   * @returns {object} What a tab stands for in the tab strip: the folder it
+   *   is shown as, or the tab itself.
+   */
+  _visibleItemOf(tab) {
+    let path = this.pathOf(tab);
+    if (!path.length) {
+      return { tab };
+    }
+    if (this._isHorizontal()) {
+      return { stackId: path[0] };
+    }
+    let collapsed = path.find(id => this.isCollapsed(id));
+    return collapsed ? { stackId: collapsed } : { tab };
+  },
+
+  /**
+   * @returns {MozTabbrowserTab|null} The stack's selected tab, or else the one
+   *   used most recently.
+   */
+  activeTab(id) {
+    let tabs = this.stackTabs(id);
+    let active = tabs.find(tab => tab.selected);
+    if (active) {
+      return active;
+    }
+    for (let tab of tabs) {
+      if (!active || tab.lastAccessed > active.lastAccessed) {
+        active = tab;
+      }
+    }
+    return active || null;
+  },
+
+  _stackMeta(id) {
+    let cache = this._index?.metas;
+    if (cache?.has(id)) {
+      return cache.get(id);
+    }
+    let meta = {};
+    for (let tab of this.stackTabs(id)) {
+      let entry = this._readMeta(tab)[id];
+      if (entry) {
+        meta = entry;
+        break;
+      }
+    }
+    cache?.set(id, meta);
+    return meta;
+  },
+
+  _captureMeta(ids) {
+    let metas = new Map();
+    for (let id of ids) {
+      metas.set(id, { ...this._stackMeta(id) });
+    }
+    return metas;
+  },
+
+  _updateStackMeta(id, changes) {
+    for (let tab of this.stackTabs(id)) {
+      let meta = this._readMeta(tab);
+      let entry = { ...meta[id], ...changes };
+      for (let key of Object.keys(entry)) {
+        if (entry[key] === undefined || entry[key] === false) {
+          delete entry[key];
+        }
+      }
+      if (Object.keys(entry).length) {
+        meta[id] = entry;
+      } else {
+        delete meta[id];
+      }
+      this._writeMeta(tab, meta);
+    }
+  },
+
+  isCollapsed(id) {
+    return !!id && !!this._stackMeta(id).collapsed;
+  },
+
+  setCollapsed(id, collapsed) {
+    if (this.stackExists(id) && this.isCollapsed(id) != !!collapsed) {
+      this._updateStackMeta(id, { collapsed: !!collapsed });
+    }
+  },
+
+  toggle(id) {
+    if (!this.stackExists(id)) {
+      return;
+    }
+    this.setCollapsed(id, !this.isCollapsed(id));
+    this.refresh();
+  },
+
+  expandStack(tab) {
+    for (let id of this.pathOf(tab)) {
+      this.setCollapsed(id, false);
+    }
+  },
+
+  stackName(id) {
+    let customName = this._stackMeta(id).name;
+    if (customName?.trim()) {
+      return customName.trim();
+    }
+    let ids = [...this._idx().stacks.keys()];
+    return `Stack ${ids.indexOf(id) + 1}`;
+  },
+
+  setStackName(id, name) {
+    if (!this.stackExists(id)) {
+      return;
+    }
+    this._updateStackMeta(id, { name: (name || "").trim() || undefined });
+  },
+
+  /**
+   * Groups changes to the stacks. Once the outermost call finishes, stacks
+   * left with fewer than two tabs or stacks are ungrouped and the tab bar is
+   * redrawn.
+   */
+  _mutate(callback) {
+    if (!this._mutationDepth) {
+      this._touched = new Set();
+    }
+    this._mutationDepth++;
+    try {
+      return callback();
+    } finally {
+      this._mutationDepth--;
+      if (!this._mutationDepth) {
+        let touched = this._touched;
+        this._touched = null;
+        this._normalize(touched);
+        this.refresh();
+      }
+    }
+  },
+
+  _touch(ids) {
+    for (let id of ids) {
+      this._touched?.add(id);
+    }
+  },
+
+  _normalize(ids) {
+    let pending = new Set(ids);
+    while (pending.size) {
+      let idx = this._buildIndex();
+      let lonely = null;
+      for (let id of pending) {
+        let stack = idx.stacks.get(id);
+        if (!stack) {
+          pending.delete(id);
+        } else if (stack.directTabs.length + stack.children.length < 2) {
+          lonely = stack;
+          break;
+        }
+      }
+      if (!lonely) {
+        return;
+      }
+      pending.delete(lonely.id);
+      if (lonely.parentId) {
+        pending.add(lonely.parentId);
+      }
+      for (let tab of lonely.tabs) {
+        this._setPath(
+          tab,
+          idx.paths.get(tab).filter(id => id != lonely.id)
+        );
+      }
+    }
+  },
+
+  /**
+   * Moves tabs next to ref. ref may be one of the moving tabs, in which case
+   * the tabs gather where ref is.
+   */
+  _placeTabs(moving, ref, before) {
+    let all = this.tabs().filter(tab => !tab.pinned);
+    let movingSet = new Set(moving);
+    moving = all.filter(tab => movingSet.has(tab));
+    if (!moving.length || !ref) {
+      return;
+    }
+    if (!movingSet.has(ref)) {
+      if (before) {
+        gBrowser.moveTabsBefore(moving, ref);
+      } else {
+        gBrowser.moveTabsAfter(moving, ref);
+      }
+      return;
+    }
+    let index = all.indexOf(ref);
+    let earlier = all.slice(0, index).findLast(tab => !movingSet.has(tab));
+    let later = all.slice(index + 1).find(tab => !movingSet.has(tab));
+    if (before ? earlier : !later) {
+      if (earlier) {
+        gBrowser.moveTabsAfter(moving, earlier);
+      }
+    } else if (later) {
+      gBrowser.moveTabsBefore(moving, later);
+    }
+  },
+
+  /**
+   * Moves a tab or a stack into the stack at the end of destPath, or out of
+   * every stack when destPath is empty.
+   *
+   * @param {object} item
+   * @param {string[]} destPath
+   * @param {MozTabbrowserTab} [ref] The tab to place the item next to;
+   *   defaults to the end of the destination stack.
+   * @param {boolean} [before]
+   * @returns {boolean} Whether the item could be moved there.
+   */
+  _moveItem(item, destPath, ref = null, before = false) {
+    let idx = this._buildIndex();
+    let moving;
+    let newPath;
+    if (item.stackId) {
+      let stack = idx.stacks.get(item.stackId);
+      if (!stack || destPath.includes(item.stackId)) {
+        return false;
+      }
+      moving = stack.tabs;
+      newPath = tab => [...destPath, ...idx.paths.get(tab).slice(stack.depth)];
+    } else {
+      let tab = item.tab;
+      if (!tab || tab.pinned || tab.closing || !idx.order.has(tab)) {
+        return false;
+      }
+      moving = [tab];
+      newPath = () => destPath;
+    }
+
+    if (!ref && destPath.length) {
+      ref = idx.stacks
+        .get(destPath.at(-1))
+        ?.tabs.findLast(tab => !moving.includes(tab));
+    }
+
+    let metas = this._captureMeta(destPath);
+    for (let tab of moving) {
+      this._touch(idx.paths.get(tab));
+      this._setPath(tab, newPath(tab), metas);
+    }
+    this._touch(destPath);
+    if (ref) {
+      this._placeTabs(moving, ref, before);
     }
     return true;
   },
 
   /**
-   * Keeps a stack intact when the tab holding it closes by handing the stack
-   * to its next member.
-   *
-   * @param {MozTabbrowserTab} closingTab
+   * Moves a new tab out of a stack it was opened in the middle of but doesn't
+   * belong to, or, when it just joined a stack, next to the rest of it.
    */
-  promoteNextStackTab(closingTab) {
-    let [newRoot, ...rest] = this.children(closingTab);
-    if (!newRoot) {
+  _repairPlacement(tab, joined = false) {
+    let idx = this._buildIndex();
+    let index = idx.order.get(tab);
+    if (index === undefined || tab.pinned) {
       return;
     }
+    let path = idx.paths.get(tab);
+    let prevPath = index > 0 ? idx.paths.get(idx.tabs[index - 1]) : [];
+    let nextPath =
+      index < idx.tabs.length - 1 ? idx.paths.get(idx.tabs[index + 1]) : [];
+    let ownStack = path.at(-1);
+    let others = ownStack
+      ? idx.stacks.get(ownStack).tabs.filter(other => other != tab)
+      : [];
 
-    let oldId = this.tabId(closingTab);
-    let newId = this.tabId(newRoot);
-
-    this.setStack(newRoot, this.stackId(closingTab) || "");
-    for (let child of rest) {
-      this.setStack(child, newId);
-    }
-
-    for (let key of [
-      this.COLLAPSED_KEY,
-      this.NAME_KEY,
-      this.LAST_SELECTED_KEY,
-    ]) {
-      let value = rest.length
-        ? this.SessionStore.getCustomTabValue(closingTab, key)
-        : "";
-      if (key == this.LAST_SELECTED_KEY && value == oldId) {
-        value = "";
+    let split = null;
+    for (let depth = 0; depth < prevPath.length; depth++) {
+      if (prevPath[depth] != nextPath[depth]) {
+        break;
       }
-      if (value) {
-        this.SessionStore.setCustomTabValue(newRoot, key, value);
-      } else {
-        this.SessionStore.deleteCustomTabValue(newRoot, key);
+      if (path[depth] != prevPath[depth]) {
+        split = prevPath[depth];
+        break;
       }
     }
+    let awayFromStack =
+      joined &&
+      others.length &&
+      !prevPath.includes(ownStack) &&
+      !nextPath.includes(ownStack);
 
-    let remembered = this._lastSelectedTabs.get(oldId);
-    this._lastSelectedTabs.delete(oldId);
-    if (rest.length && remembered && remembered != closingTab) {
-      this._lastSelectedTabs.set(newId, remembered);
-    } else {
-      this._lastSelectedTabs.delete(newId);
+    let ref = null;
+    if (split || awayFromStack) {
+      ref = others.length ? others.at(-1) : idx.stacks.get(split).tabs.at(-1);
     }
+    if (ref) {
+      gBrowser.moveTabsAfter([tab], ref);
+    }
+  },
 
-    for (
-      let ancestor = this.parent(closingTab);
-      ancestor;
-      ancestor = this.parent(ancestor)
-    ) {
-      let ancestorId = this.tabId(ancestor);
-      if (
-        this.SessionStore.getCustomTabValue(ancestor, this.LAST_SELECTED_KEY) ==
-        oldId
-      ) {
-        this.SessionStore.setCustomTabValue(
-          ancestor,
-          this.LAST_SELECTED_KEY,
-          newId
-        );
-      }
-      if (this._lastSelectedTabs.get(ancestorId) == closingTab) {
-        this._lastSelectedTabs.set(ancestorId, newRoot);
-      }
-    }
+  moveItem(item, destPath, ref = null, before = false) {
+    return this._mutate(() => this._moveItem(item, destPath, ref, before));
   },
 
   /**
-   * Closes the given tabs along with every tab stacked under them.
+   * Moves a tab or stack into a stack.
    *
-   * @param {MozTabbrowserTab[]} tabs
+   * @param {MozTabbrowserTab|object} tabOrItem
+   * @param {string} stackId
+   * @param {MozTabbrowserTab} [ref] The tab to place it next to; defaults to
+   *   the end of the stack.
+   * @param {boolean} [before]
    */
-  closeStacks(tabs) {
-    let tabsToClose = new Set();
-    for (let tab of tabs) {
-      if (!tab || tab.closing) {
-        continue;
-      }
-      for (let member of this.subtree(tab)) {
-        tabsToClose.add(member);
-      }
+  addToStack(tabOrItem, stackId, ref = null, before = false) {
+    if (!this.stackExists(stackId)) {
+      return false;
     }
-    if (!tabsToClose.size) {
-      return;
-    }
-    gBrowser.removeTabs([...tabsToClose], { animate: true });
+    let item = this._asItem(tabOrItem);
+    return this.moveItem(item, this.stackPath(stackId), ref, before);
   },
 
-  isCollapsed(tab) {
-    return (
-      this.SessionStore.getCustomTabValue(tab, this.COLLAPSED_KEY) == "true"
+  dropItem(item, target, zone) {
+    if (this._sameItem(item, target)) {
+      return false;
+    }
+    if (zone == "into" && target.stackId) {
+      return this.addToStack(item, target.stackId);
+    }
+    let tabs = this._itemTabs(target);
+    let before = zone == "before";
+    return this.moveItem(
+      item,
+      this._containerOf(target),
+      before ? tabs[0] : tabs.at(-1),
+      before
     );
   },
 
-  toggle(tab) {
-    let stack = this.stackTabs(tab);
-    if (stack.length < 2) {
-      return;
-    }
-
-    let root = stack[0];
-    if (this.isCollapsed(root)) {
-      this.SessionStore.deleteCustomTabValue(root, this.COLLAPSED_KEY);
-    } else {
-      if (this.isAncestor(root, gBrowser.selectedTab)) {
-        this._selectStackRoot(root);
+  _validItems(items) {
+    let result = [];
+    for (let item of items || []) {
+      item = this._asItem(item);
+      if (!item?.stackId && !item?.tab) {
+        continue;
       }
-      this.SessionStore.setCustomTabValue(root, this.COLLAPSED_KEY, "true");
+      let valid = item.stackId
+        ? this.stackExists(item.stackId)
+        : !item.tab.pinned && !item.tab.closing;
+      if (valid && !result.some(other => this._sameItem(other, item))) {
+        result.push(item);
+      }
     }
-    this.refresh();
+    // A tab or stack inside a chosen stack comes along with it.
+    return result.filter(
+      item =>
+        !result.some(
+          other =>
+            other.stackId && this._containerOf(item).includes(other.stackId)
+        )
+    );
   },
 
   /**
-   * Selects a stack's own tab without jumping to its last selected member.
+   * Makes a new stack from tabs and stacks. It goes in the deepest stack that
+   * holds all of them, where the first of them was.
    *
-   * @param {MozTabbrowserTab} root
+   * @param {Array<MozTabbrowserTab|object>} items
+   * @returns {string|null} The new stack's ID.
    */
-  _selectStackRoot(root) {
-    this._selectingStackRoot = true;
+  createStack(items) {
+    return this._mutate(() => {
+      items = this._validItems(items);
+      if (!items.length) {
+        return null;
+      }
+      let idx = this._buildIndex();
+      let first = item => this._itemTabs(item)[0];
+      items.sort((a, b) => idx.order.get(first(a)) - idx.order.get(first(b)));
+
+      let containers = items.map(item => this._containerOf(item));
+      let prefix = containers[0];
+      for (let container of containers) {
+        let depth = 0;
+        while (
+          depth < prefix.length &&
+          depth < container.length &&
+          prefix[depth] == container[depth]
+        ) {
+          depth++;
+        }
+        prefix = prefix.slice(0, depth);
+      }
+
+      let anchorTab = first(items[0]);
+      let anchorPath = idx.paths.get(anchorTab);
+      let ref =
+        anchorPath.length > prefix.length
+          ? idx.stacks.get(anchorPath[prefix.length]).tabs[0]
+          : anchorTab;
+      let destPath = [...prefix, this._newStackId()];
+      let before = true;
+      for (let item of items) {
+        this._moveItem(item, destPath, ref, before);
+        ref = this._itemTabs(item).at(-1);
+        before = false;
+      }
+      return destPath.at(-1);
+    });
+  },
+
+  openTabInNewStack(tab) {
+    if (!tab || tab.pinned || tab.closing) {
+      return;
+    }
+    this._openTab(newTab => {
+      this._moveItem({ tab: newTab }, this.pathOf(tab), tab, false);
+      this.createStack([tab, newTab]);
+    });
+  },
+
+  openTabInStack(stackId) {
+    if (!this.stackExists(stackId)) {
+      return;
+    }
+    this._openTab(newTab =>
+      this._moveItem({ tab: newTab }, this.stackPath(stackId))
+    );
+  },
+
+  _openTab(callback) {
+    this._onNextTabOpen = callback;
     try {
-      gBrowser.selectedTab = root;
+      openTrustedLinkIn(BROWSER_NEW_TAB_URL, "tab", {
+        relatedToCurrent: true,
+        inBackground: false,
+        skipTabAnimation: true,
+      });
     } finally {
-      this._selectingStackRoot = false;
-    }
-  },
-
-  expandStack(tab) {
-    let root = this.isParent(tab) ? tab : this.parent(tab);
-    for (; root; root = this.parent(root)) {
-      this.SessionStore.deleteCustomTabValue(root, this.COLLAPSED_KEY);
+      this._onNextTabOpen = null;
     }
   },
 
   /**
-   * Move a tab within its stack to a new position relative to a target tab.
-   *
-   * @param {MozTabbrowserTab} tab - The tab to move.
-   * @param {MozTabbrowserTab} targetTab - The tab to position relative to.
-   * @param {boolean} before - If true, place before targetTab; otherwise after.
-   * @param {MozTabbrowserTab} [root] - The stack both tabs belong to; defaults
-   *   to tab's parent.
+   * Takes a tab or stack out of the stack holding it, into the stack around
+   * that one.
    */
-  moveInStack(tab, targetTab, before = false, root = null) {
-    if (!tab || !targetTab || tab === targetTab) {
+  removeFromStack(tabOrItem) {
+    let item = this._asItem(tabOrItem);
+    return this._mutate(() => {
+      let container = this._containerOf(item);
+      if (!container.length) {
+        return false;
+      }
+      let moving = this._itemTabs(item);
+      let ref = this.stackTabs(container.at(-1))
+        .filter(tab => !moving.includes(tab))
+        .at(-1);
+      return this._moveItem(item, container.slice(0, -1), ref, false);
+    });
+  },
+
+  dissolveStack(id) {
+    this._mutate(() => {
+      let idx = this._buildIndex();
+      let stack = idx.stacks.get(id);
+      if (!stack) {
+        return;
+      }
+      this._touch(idx.paths.get(stack.tabs[0]).slice(0, stack.depth));
+      for (let tab of stack.tabs) {
+        this._setPath(
+          tab,
+          idx.paths.get(tab).filter(stackId => stackId != id)
+        );
+      }
+    });
+  },
+
+  unstackItems(items) {
+    this._mutate(() => {
+      for (let item of this._validItems(items)) {
+        if (item.stackId) {
+          this.dissolveStack(item.stackId);
+        } else {
+          this.removeFromStack(item);
+        }
+      }
+    });
+    gBrowser.clearMultiSelectedTabs?.();
+  },
+
+  selectStack(id) {
+    let tab = this.activeTab(id);
+    if (!tab) {
       return;
     }
-    root ||= this.parent(tab);
-    if (
-      !root ||
-      (tab != root && this.parent(tab) != root) ||
-      (targetTab != root && this.parent(targetTab) != root)
-    ) {
-      return;
+    for (let stackId of this.stackPath(id)) {
+      this.setCollapsed(stackId, false);
     }
-    let movingTabs = tab == root ? [tab] : this.subtree(tab);
-    let targetTabs = targetTab == root ? [targetTab] : this.subtree(targetTab);
-    if (before) {
-      gBrowser.moveTabsBefore(movingTabs, targetTabs[0]);
-    } else {
-      gBrowser.moveTabsAfter(movingTabs, targetTabs.at(-1));
-    }
+    gBrowser.selectedTab = tab;
     this.refresh();
   },
 
-  moveStack(tab, targetTab, before = false) {
-    let movingTabs = this.subtree(this.topLevelTab(tab));
-    if (!targetTab || movingTabs.includes(targetTab)) {
+  closeItems(items) {
+    let tabsToClose = new Set();
+    for (let item of items) {
+      for (let tab of this._itemTabs(item)) {
+        if (tab && !tab.closing) {
+          tabsToClose.add(tab);
+        }
+      }
+    }
+    if (tabsToClose.size) {
+      gBrowser.removeTabs([...tabsToClose], { animate: true });
+    }
+  },
+
+  /**
+   * Converts stacks saved by older versions, where a stack belonged to a tab
+   * that held the other tabs.
+   */
+  migrateLegacyStacks() {
+    let legacyKeys = [
+      this.LEGACY_STACK_KEY,
+      this.LEGACY_PARENT_KEY,
+      this.LEGACY_TAB_ID_KEY,
+      this.LEGACY_COLLAPSED_KEY,
+      this.LEGACY_LAST_SELECTED_KEY,
+      this.LEGACY_NAME_KEY,
+    ];
+    let get = (tab, key) => this.SessionStore.getCustomTabValue(tab, key);
+    let tabs = this.tabs();
+    if (!tabs.some(tab => legacyKeys.some(key => get(tab, key)))) {
       return;
     }
-    let targetTabs = this.subtree(this.topLevelTab(targetTab));
-    if (before) {
-      gBrowser.moveTabsBefore(movingTabs, targetTabs[0]);
-    } else {
-      gBrowser.moveTabsAfter(movingTabs, targetTabs.at(-1));
+
+    let byId = new Map();
+    for (let tab of tabs) {
+      let id = get(tab, this.LEGACY_TAB_ID_KEY);
+      if (id) {
+        byId.set(id, tab);
+      }
     }
+    let parentOf = tab => {
+      let id = get(tab, this.LEGACY_PARENT_KEY);
+      return (id && byId.get(id)) || null;
+    };
+    let holders = new Set(tabs.map(parentOf).filter(Boolean));
+
+    let collapsedFlat = new Set(
+      tabs
+        .filter(tab => get(tab, this.LEGACY_COLLAPSED_KEY) == "true")
+        .map(tab => get(tab, this.LEGACY_STACK_KEY))
+        .filter(Boolean)
+    );
+
+    let plans = [];
+    for (let tab of tabs) {
+      let flatId = get(tab, this.LEGACY_STACK_KEY);
+      let path = [];
+      let metas = new Map();
+      if (flatId) {
+        path = [flatId];
+        if (collapsedFlat.has(flatId)) {
+          metas.set(flatId, { collapsed: true });
+        }
+      } else {
+        let chain = [];
+        let seen = new Set([tab]);
+        for (
+          let parent = parentOf(tab);
+          parent && !seen.has(parent);
+          parent = parentOf(parent)
+        ) {
+          seen.add(parent);
+          chain.unshift(parent);
+        }
+        if (holders.has(tab)) {
+          chain.push(tab);
+        }
+        for (let holder of chain) {
+          let id = get(holder, this.LEGACY_TAB_ID_KEY);
+          path.push(id);
+          let meta = {};
+          let name = get(holder, this.LEGACY_NAME_KEY);
+          if (name?.trim()) {
+            meta.name = name.trim();
+          }
+          if (get(holder, this.LEGACY_COLLAPSED_KEY) == "true") {
+            meta.collapsed = true;
+          }
+          metas.set(id, meta);
+        }
+      }
+      if (path.length && !tab.pinned && !this._readPath(tab).length) {
+        plans.push({ tab, path, metas });
+      }
+    }
+
+    this._mutate(() => {
+      for (let { tab, path, metas } of plans) {
+        this._setPath(tab, path, metas);
+        this._touch(path);
+      }
+      for (let tab of tabs) {
+        for (let key of legacyKeys) {
+          this.SessionStore.deleteCustomTabValue(tab, key);
+        }
+      }
+    });
+  },
+
+  _contextTarget() {
+    let trigger = this.menu?.triggerNode;
+    let button = trigger?.closest?.(".tab-stack-tab");
+    if (button) {
+      return button.stackId && this.stackExists(button.stackId)
+        ? { stackId: button.stackId }
+        : { tab: button.tab };
+    }
+    let tab = trigger?.closest?.("tab");
+    if (tab) {
+      return this._visibleItemOf(tab);
+    }
+    return TabContextMenu.contextTab
+      ? { tab: TabContextMenu.contextTab }
+      : null;
+  },
+
+  _buildMenuPlan() {
+    let plan = {};
+    let active = gBrowser.selectedTab;
+    let activePath = active && !active.pinned ? this.pathOf(active) : [];
+    let activeStack = activePath.at(-1) || null;
+
+    if (TabContextMenu.multiselected) {
+      let items = this._validItems(
+        (TabContextMenu.contextTabs || []).map(tab => this._visibleItemOf(tab))
+      );
+      let containers = items.map(item => this._containerOf(item));
+      let sameStack =
+        containers.length &&
+        containers[0].length &&
+        containers.every(
+          container => container.join("/") == containers[0].join("/")
+        ) &&
+        this.stackItems(containers[0].at(-1)).length == items.length;
+      if (items.length >= 2 && !sameStack) {
+        plan.stackSelected = {
+          label: "Stack Selected Tabs",
+          run: () => {
+            this.createStack(items);
+            gBrowser.clearMultiSelectedTabs?.();
+          },
+        };
+      }
+      if (items.some((item, i) => item.stackId || containers[i].length)) {
+        plan.unstackSelected = {
+          label: "Unstack Selected Tabs",
+          run: () => this.unstackItems(items),
+        };
+      }
+      return plan;
+    }
+
+    let item = this._contextTarget();
+    if (!item || (item.tab && (item.tab.pinned || item.tab.closing))) {
+      return plan;
+    }
+    let container = this._containerOf(item);
+    let containerStack = container.at(-1) || null;
+    let isActive = item.tab == active;
+    let holdsActive = item.stackId && activePath.includes(item.stackId);
+
+    if (isActive) {
+      if (activeStack) {
+        plan.stack = {
+          label: "Create Nested Tab Stack",
+          run: () => this.openTabInNewStack(item.tab),
+        };
+      }
+    } else if (!holdsActive && active && !active.pinned) {
+      if (activeStack && containerStack != activeStack) {
+        plan.stack = {
+          label: "Add to Active Tab Stack",
+          run: () => this.addToStack(item, activeStack),
+        };
+      } else {
+        plan.stack = {
+          label: activeStack
+            ? "Create Nested Tab Stack"
+            : "Stack With Active Tab",
+          run: () => this.createStack([{ tab: active }, item]),
+        };
+      }
+    }
+
+    if (item.stackId) {
+      plan.unstack = {
+        label: "Ungroup Tab Stack",
+        run: () => this.dissolveStack(item.stackId),
+      };
+    } else if (containerStack) {
+      plan.unstack = {
+        label: "Unstack Tab",
+        run: () => this.removeFromStack(item),
+      };
+    }
+
+    let toggleId = item.stackId || containerStack;
+    if (toggleId) {
+      plan.toggle = {
+        label: this.isCollapsed(toggleId)
+          ? "Expand Tab Stack"
+          : "Collapse Tab Stack",
+        run: () => this.toggle(toggleId),
+      };
+    }
+    return plan;
+  },
+
+  MENU_ITEMS: {
+    context_StackUnderActive: "stack",
+    context_StackSelectedTabs: "stackSelected",
+    context_Unstack: "unstack",
+    context_UnstackSelectedTabs: "unstackSelected",
+    context_ToggleStack: "toggle",
   },
 
   updateMenu() {
-    let tab = TabContextMenu.contextTab;
-    let parent = gBrowser.selectedTab;
-    let isMulti = !!TabContextMenu.multiselected;
-    let contextTabs = [tab];
-    if (isMulti && TabContextMenu.contextTabs) {
-      contextTabs = TabContextMenu.contextTabs;
+    let plan = (this._menuPlan = this._buildMenuPlan());
+    let items = [];
+    for (let [id, key] of Object.entries(this.MENU_ITEMS)) {
+      let menuItem = document.getElementById(id);
+      if (!menuItem) {
+        continue;
+      }
+      items.push(menuItem);
+      menuItem.hidden = !plan[key];
+      if (plan[key]) {
+        menuItem.label = plan[key].label;
+      }
     }
-    let unpinnedSelectedTabs = contextTabs.filter(
-      t => t && !t.pinned && !t.closing
-    );
-
-    let stackRoots = unpinnedSelectedTabs.filter(
-      t =>
-        !unpinnedSelectedTabs.some(
-          candidate => candidate != t && this.isAncestor(candidate, t)
-        )
-    );
-    let canStackMulti = isMulti && stackRoots.length >= 2;
-
-    let canCreateNested =
-      !isMulti && tab && tab == parent && !tab.pinned && this.isChild(tab);
-    let canStackSingle =
-      canCreateNested ||
-      (!isMulti &&
-        tab &&
-        parent &&
-        tab != parent &&
-        !tab.pinned &&
-        !parent.pinned &&
-        !this.isAncestor(tab, parent) &&
-        this.parent(tab) != parent);
-
-    let canUnstackMulti =
-      isMulti && unpinnedSelectedTabs.some(t => this.isChild(t));
-    let canUnstackSingle = !isMulti && tab && this.isChild(tab);
-
-    let stack = document.getElementById("context_StackUnderActive");
-    let stackSelected = document.getElementById("context_StackSelectedTabs");
-    let unstack = document.getElementById("context_Unstack");
-    let unstackSelected = document.getElementById(
-      "context_UnstackSelectedTabs"
-    );
-    let toggle = document.getElementById("context_ToggleStack");
     let separator = document.getElementById("context_StackSeparator");
-
-    if (stackSelected) {
-      stackSelected.hidden = !canStackMulti;
-      if (stack) {
-        stack.hidden = !canStackSingle;
-        stack.label = canCreateNested
-          ? "Create Nested Tab Stack"
-          : "Stack Under Active Tab";
-      }
-    } else if (stack) {
-      stack.hidden = !canStackSingle && !canStackMulti;
-      if (canCreateNested) {
-        stack.label = "Create Nested Tab Stack";
-      } else if (canStackMulti) {
-        stack.label = "Stack Selected Tabs";
-      } else {
-        stack.label = "Stack Under Active Tab";
-      }
-    }
-
-    if (unstackSelected) {
-      unstackSelected.hidden = !canUnstackMulti;
-      if (unstack) {
-        unstack.hidden = !canUnstackSingle;
-      }
-    } else if (unstack) {
-      unstack.hidden = !canUnstackSingle && !canUnstackMulti;
-      unstack.label = canUnstackMulti ? "Unstack Selected Tabs" : "Unstack Tab";
-    }
-
-    if (toggle) {
-      toggle.hidden = isMulti || !this.isParent(tab);
-      toggle.label = this.isCollapsed(tab)
-        ? "Expand Tab Stack"
-        : "Collapse Tab Stack";
-    }
-
     if (separator) {
-      separator.hidden = [
-        stack,
-        stackSelected,
-        unstack,
-        unstackSelected,
-        toggle,
-      ].every(item => !item || item.hidden);
+      separator.hidden = items.every(item => item.hidden);
     }
   },
 
-  stackName(tab) {
-    let customName = this.SessionStore.getCustomTabValue(tab, this.NAME_KEY);
-    if (customName?.trim()) {
-      return customName.trim();
-    }
-    let stackFolders = (this._index?.tabs || this.tabs()).filter(candidate =>
-      this.isParent(candidate)
-    );
-    return `Stack ${stackFolders.indexOf(tab) + 1}`;
-  },
-
-  setCustomStackName(tab, name) {
-    if (!tab || tab.closing) {
-      return;
-    }
-    let trimmed = (name || "").trim();
-    if (trimmed) {
-      this.SessionStore.setCustomTabValue(tab, this.NAME_KEY, trimmed);
-    } else {
-      this.SessionStore.deleteCustomTabValue(tab, this.NAME_KEY);
-    }
+  doMenuCommand(menuItemId) {
+    this._menuPlan?.[this.MENU_ITEMS[menuItemId]]?.run();
   },
 
   /**
    * Firefox rewrites a tab's label text whenever its page title changes, so
-   * a stack's own tab has to put the stack name back.
+   * a tab shown as a folder has to put the stack name back.
    *
    * @param {MozTabbrowserTab} tab
    */
   _updateFolderLabel(tab) {
-    if (
-      !this._isHorizontal() ||
-      tab == this._renamingTab ||
-      this.isChild(tab) ||
-      !this.isParent(tab)
-    ) {
+    if (tab == this._renamingTab || !tab.stackFolderId) {
+      return;
+    }
+    if (!this.stackExists(tab.stackFolderId)) {
       return;
     }
     let tabLabel = tab.querySelector(".tab-label");
     if (tabLabel) {
-      tabLabel.textContent = this.stackName(tab);
+      tabLabel.textContent = this.stackName(tab.stackFolderId);
     }
   },
 
-  startRenameStack(tab, element) {
-    if (!tab || tab.closing || !element) {
+  startRenameStack(stackId, element) {
+    if (!this.stackExists(stackId) || !element) {
       return;
     }
     if (this._activeRenameCleanup) {
@@ -1069,7 +1449,7 @@ var TabStacks = {
     );
     input.type = "text";
     input.className = "tab-stack-rename-input";
-    input.value = this.stackName(tab);
+    input.value = this.stackName(stackId);
 
     let finished = false;
     let finish = save => {
@@ -1082,14 +1462,16 @@ var TabStacks = {
       this._renamingElement = null;
       this._activeRenameCleanup = null;
       if (save) {
-        this.setCustomStackName(tab, input.value);
+        this.setStackName(stackId, input.value);
       }
       input.remove();
       tabLabel.hidden = false;
       this.refresh();
     };
 
-    this._renamingTab = tab;
+    this._renamingTab = element.classList.contains("tab-stack-tab")
+      ? null
+      : element;
     this._renamingElement = element;
     this._activeRenameCleanup = finish;
 
@@ -1126,9 +1508,11 @@ var TabStacks = {
     }
   },
 
-  createStackBarTab(tab, selected = tab.selected, folderName = null) {
-    let label = folderName || tab.label;
-    let isSelected = selected && !folderName;
+  createStackBarTab(item) {
+    let folderId = item.stackId || null;
+    let tab = folderId ? this.activeTab(folderId) : item.tab;
+    let label = folderId ? this.stackName(folderId) : tab.label;
+    let isSelected = !folderId && tab.selected;
     let button = document.createXULElement("toolbarbutton");
     button.className = "toolbarbutton-1 tabbrowser-tab tab-stack-tab";
     button.setAttribute("context", "tabContextMenu");
@@ -1143,22 +1527,25 @@ var TabStacks = {
       isSelected && tab.hasAttribute("visuallyselected")
     );
     button.tab = tab;
+    button.stackId = folderId;
     button.setAttribute("draggable", "true");
 
     let tabStack = tab.querySelector(".tab-stack").cloneNode(true);
     tabStack.querySelector(".tab-stack-count")?.remove();
-    if (folderName) {
+    tabStack.querySelector(".tab-stack-rename-input")?.remove();
+    if (folderId) {
       tabStack.querySelector(".tab-background")?.removeAttribute("selected");
       tabStack.querySelector(".tab-content")?.removeAttribute("selected");
-      this._addCountBadge(tabStack, this.subtree(tab).length);
+      this._addCountBadge(tabStack, this.stackTabs(folderId).length);
     }
     let tabLabel = tabStack.querySelector(".tab-label");
     if (tabLabel) {
+      tabLabel.hidden = false;
       tabLabel.textContent = label;
     }
     let tabIcon = tabStack.querySelector(".tab-icon-image");
     if (tabIcon) {
-      tabIcon.hidden = !!folderName;
+      tabIcon.hidden = !!folderId;
     }
     button.append(tabStack);
 
@@ -1170,11 +1557,11 @@ var TabStacks = {
       event.preventDefault();
       event.stopPropagation();
       if (
-        folderName &&
+        folderId &&
         event.button === 0 &&
         !event.target.closest(".tab-close-button")
       ) {
-        this.startRenameStack(tab, button);
+        this.startRenameStack(folderId, button);
       }
     });
 
@@ -1182,12 +1569,7 @@ var TabStacks = {
       event.stopPropagation();
       if (event.target.closest(".tab-close-button")) {
         button._closeRequested = true;
-        // A nested stack shown as a folder closes with all its tabs.
-        if (folderName) {
-          this.closeStacks([tab]);
-        } else {
-          gBrowser.removeTab(tab);
-        }
+        this.closeItems([item]);
       }
     });
 
@@ -1196,8 +1578,8 @@ var TabStacks = {
       if (button._closeRequested || tab.closing) {
         return;
       }
-      if (tab == this.topLevelTab(tab)) {
-        this._selectStackRoot(tab);
+      if (folderId) {
+        this.selectStack(folderId);
       } else {
         gBrowser.selectedTab = tab;
       }
@@ -1206,7 +1588,7 @@ var TabStacks = {
     // reordering within the stack bar or dragging from regular tab bar
     button.addEventListener("dragstart", event => {
       event.stopPropagation();
-      this._draggedStackTab = tab;
+      this._draggedItem = item;
       this._isDraggingTab = true;
       button.toggleAttribute("stack-dragging", true);
       event.dataTransfer.effectAllowed = "move";
@@ -1221,15 +1603,15 @@ var TabStacks = {
       } catch (e) {}
     });
 
+    let canDrop = draggedItem =>
+      draggedItem && !this._sameItem(draggedItem, item);
+
     button.addEventListener("dragover", event => {
       if (!this.isTabDrag(event)) {
         return;
       }
-      let draggedTab = this.getDraggedTab(event);
-      if (
-        draggedTab &&
-        (draggedTab === tab || draggedTab.pinned || draggedTab.closing)
-      ) {
+      let draggedItem = this.getDraggedItem(event);
+      if (!canDrop(draggedItem)) {
         return;
       }
       event.preventDefault();
@@ -1237,51 +1619,36 @@ var TabStacks = {
       event.dataTransfer.dropEffect = "move";
       this._isDraggingTab = true;
 
-      let dropBefore = this._isDropBefore(event, button);
+      let zone = this._dropZone(event, button, !!folderId);
       let row = button.closest(".tab-stack-bar-row");
       if (row) {
         this._clearStackBarIndicators(row);
       }
-      button.toggleAttribute("stack-drop-before", dropBefore);
-      button.toggleAttribute("stack-drop-after", !dropBefore);
+      button.toggleAttribute("stack-drop-before", zone == "before");
+      button.toggleAttribute("stack-drop-after", zone == "after");
+      button.toggleAttribute("stack-drop-into", zone == "into");
     });
 
     button.addEventListener("dragleave", event => {
       event.stopPropagation();
       button.removeAttribute("stack-drop-before");
       button.removeAttribute("stack-drop-after");
+      button.removeAttribute("stack-drop-into");
     });
 
     button.addEventListener("drop", event => {
-      let draggedTab = this.getDraggedTab(event);
-      if (
-        !draggedTab ||
-        draggedTab === tab ||
-        draggedTab.pinned ||
-        draggedTab.closing
-      ) {
+      let draggedItem = this.getDraggedItem(event);
+      if (!canDrop(draggedItem)) {
         return;
       }
       event.preventDefault();
       event.stopPropagation();
 
-      let dropBefore = this._isDropBefore(event, button);
+      let zone = this._dropZone(event, button, !!folderId);
       button.removeAttribute("stack-drop-before");
       button.removeAttribute("stack-drop-after");
-
-      let root = button.closest(".tab-stack-bar-row")?.stackRoot;
-      if (!root) {
-        return;
-      }
-
-      let inRow = candidate =>
-        candidate == root || this.parent(candidate) == root;
-      if (!inRow(draggedTab)) {
-        this.stack(draggedTab, root);
-      }
-      if (inRow(draggedTab) && inRow(tab)) {
-        this.moveInStack(draggedTab, tab, dropBefore, root);
-      }
+      button.removeAttribute("stack-drop-into");
+      this.dropItem(draggedItem, item, zone);
       this._resetDragState();
     });
 
@@ -1296,7 +1663,7 @@ var TabStacks = {
     return button;
   },
 
-  createStackBarNewTabButton(stackRoot = null) {
+  createStackBarNewTabButton(stackId) {
     let button = document.createXULElement("toolbarbutton");
     button.className = "toolbarbutton-1 tab-stack-newtab-button";
     document.l10n.setAttributes(button, "tabs-toolbar-new-tab");
@@ -1306,13 +1673,7 @@ var TabStacks = {
       }
       event.preventDefault();
       event.stopPropagation();
-      let root =
-        stackRoot ||
-        button.closest(".tab-stack-bar-row")?.stackRoot ||
-        this.activeStackTabs()[0];
-      if (root) {
-        this.openTabInStack(root);
-      }
+      this.openTabInStack(stackId);
     });
     return button;
   },
@@ -1322,8 +1683,7 @@ var TabStacks = {
       if (event.target.closest(".tab-stack-tab") || !this.isTabDrag(event)) {
         return;
       }
-      let draggedTab = this.getDraggedTab(event);
-      if (draggedTab && (draggedTab.pinned || draggedTab.closing)) {
+      if (!this.getDraggedItem(event)) {
         return;
       }
       event.preventDefault();
@@ -1350,43 +1710,29 @@ var TabStacks = {
       if (event.target.closest(".tab-stack-tab")) {
         return;
       }
-      let draggedTab = this.getDraggedTab(event);
-      if (!draggedTab || draggedTab.pinned || draggedTab.closing) {
+      let draggedItem = this.getDraggedItem(event);
+      if (!draggedItem) {
         return;
       }
       event.preventDefault();
       event.stopPropagation();
       this._clearStackBarIndicators(row);
-
-      let root = row.stackRoot;
-      if (!root) {
-        return;
-      }
-
-      if (draggedTab == root || this.parent(draggedTab) == root) {
-        let lastTab = this.children(root).at(-1);
-        if (lastTab && draggedTab !== lastTab) {
-          this.moveInStack(draggedTab, lastTab, false, root);
-        }
-      } else {
-        this.stack(draggedTab, root);
-      }
+      this.addToStack(draggedItem, row.stackId);
       this._resetDragState();
     });
   },
 
   stackRows() {
     let rows = [];
-    let tab = gBrowser.selectedTab;
-    while (tab) {
-      let stack = this.stackTabs(tab);
-      if (!stack.length) {
+    let selected = gBrowser.selectedTab;
+    if (!selected || selected.pinned) {
+      return rows;
+    }
+    for (let id of this.pathOf(selected)) {
+      if (this.isCollapsed(id)) {
         break;
       }
-      if (!this.isCollapsed(stack[0])) {
-        rows.unshift(stack);
-      }
-      tab = this.parent(stack[0]);
+      rows.push(id);
     }
     return rows;
   },
@@ -1403,25 +1749,17 @@ var TabStacks = {
     }
 
     this._withIndex(() => {
-      let stacks = this._isHorizontal() ? this.stackRows() : [];
-      bar.hidden = !stacks.length;
+      let stackIds = this._isHorizontal() ? this.stackRows() : [];
+      bar.hidden = !stackIds.length;
 
-      let rows = stacks.map(stack => {
-        let root = stack[0];
+      let rows = stackIds.map(stackId => {
         let row = document.createXULElement("hbox");
         row.className = "tab-stack-bar-row";
         row.setAttribute("role", "tablist");
-        row.stackRoot = root;
-        let currentTab = this.currentStackTab(stack);
+        row.stackId = stackId;
         row.append(
-          ...this.stackBarTabs(root).map(tab =>
-            this.createStackBarTab(
-              tab,
-              tab == currentTab,
-              tab != root && this.isParent(tab) ? this.stackName(tab) : null
-            )
-          ),
-          this.createStackBarNewTabButton(root)
+          ...this.stackItems(stackId).map(item => this.createStackBarTab(item)),
+          this.createStackBarNewTabButton(stackId)
         );
         this._setupStackBarRowDnd(row);
         return row;
@@ -1430,17 +1768,44 @@ var TabStacks = {
     });
   },
 
+  /**
+   * @returns {Map<MozTabbrowserTab, string>} The tabs shown as folders in the
+   *   tab strip, and the stack each one stands for.
+   */
+  _folderTabs(isHorizontal) {
+    let folders = new Map();
+    for (let stack of this._index.stacks.values()) {
+      let shown;
+      if (isHorizontal) {
+        shown = stack.depth == 0;
+      } else {
+        let path = this._index.paths.get(stack.tabs[0]);
+        shown =
+          this.isCollapsed(stack.id) &&
+          !path.slice(0, stack.depth).some(id => this.isCollapsed(id));
+      }
+      if (shown) {
+        folders.set(this.activeTab(stack.id), stack.id);
+      }
+    }
+    return folders;
+  },
+
   refresh() {
+    if (this._mutationDepth) {
+      return;
+    }
     this._withIndex(() => {
       let isHorizontal = this._isHorizontal();
+      let folders = this._folderTabs(isHorizontal);
       for (let tab of this._index.tabs) {
-        this._refreshTab(tab, isHorizontal);
+        this._refreshTab(tab, isHorizontal, folders.get(tab));
       }
       this.renderStackBars();
     });
   },
 
-  _refreshTab(tab, isHorizontal) {
+  _refreshTab(tab, isHorizontal, folderId) {
     for (let attribute of [
       "stack-child",
       "stack-hidden",
@@ -1450,6 +1815,7 @@ var TabStacks = {
     ]) {
       tab.removeAttribute(attribute);
     }
+    tab.stackFolderId = folderId || null;
     tab.style.setProperty("--stack-depth", 0);
     tab.querySelector(".tab-stack-count")?.remove();
     let tabLabel = tab.querySelector(".tab-label");
@@ -1461,36 +1827,38 @@ var TabStacks = {
       tabIcon.hidden = false;
     }
 
-    // Horizontal tabs show a whole stack as one folder tab.
-    if (isHorizontal && this.isStacked(tab)) {
-      if (this.isChild(tab)) {
-        tab.toggleAttribute("stack-child", true);
-        return;
-      }
+    let path = this._index.paths.get(tab);
+    if (!path.length) {
+      return;
+    }
+
+    if (folderId) {
       tab.toggleAttribute("stack-folder", true);
       this._updateFolderLabel(tab);
       if (tabIcon) {
         tabIcon.hidden = true;
       }
-      this._addCountBadge(tab, this.subtree(tab).length);
+      this._addCountBadge(tab, this.stackTabs(folderId).length);
+    }
+
+    // Horizontal tabs show each outer stack as one folder.
+    if (isHorizontal) {
+      if (!folderId) {
+        tab.toggleAttribute("stack-child", true);
+      }
       return;
     }
 
-    // Vertical tabs show every tab, indented by how deeply it is nested.
-    let depth = 0;
-    let hidden = false;
-    for (let parent = this.parent(tab); parent; parent = this.parent(parent)) {
-      depth++;
-      hidden ||= this.isCollapsed(parent);
-    }
+    // Vertical tabs show every tab, indented by how deeply it is nested. A
+    // collapsed stack is shown as one folder.
+    let collapsedDepth = path.findIndex(id => this.isCollapsed(id));
+    let depth = collapsedDepth == -1 ? path.length : collapsedDepth;
     tab.toggleAttribute("stack-child", depth > 0);
-    tab.toggleAttribute("stack-hidden", hidden);
+    tab.toggleAttribute("stack-hidden", collapsedDepth != -1 && !folderId);
     tab.style.setProperty("--stack-depth", depth);
-
-    if (this.isParent(tab)) {
+    if (folderId) {
       tab.toggleAttribute("stack-current", true);
-      tab.toggleAttribute("stack-collapsed", this.isCollapsed(tab));
-      this._addCountBadge(tab, this.subtree(tab).length);
+      tab.toggleAttribute("stack-collapsed", true);
     }
   },
 };

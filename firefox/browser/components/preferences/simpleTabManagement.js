@@ -78,20 +78,13 @@ var gSimpleTabManagementPane = {
     const stacks = new Map();
     const unstackedTabs = [];
     const tabStacks = this._browserWindow.TabStacks;
-    const processedRoots = new Set();
 
     for (const tab of tabs) {
-      const root = tabStacks?.topLevelTab(tab) || tab;
-      if (processedRoots.has(root)) {
-        continue;
-      }
-      processedRoots.add(root);
-
-      const stack = tabStacks?.subtree(root) || [root];
-      if (stack.length > 1) {
-        stacks.set(tabStacks.tabId(root), stack);
-      } else {
-        unstackedTabs.push(root);
+      const stackId = tabStacks?.topLevelStackId(tab);
+      if (!stackId) {
+        unstackedTabs.push(tab);
+      } else if (!stacks.has(stackId)) {
+        stacks.set(stackId, tabStacks.stackTabs(stackId));
       }
     }
 
@@ -101,7 +94,12 @@ var gSimpleTabManagementPane = {
       stackNumber++;
       const collapsed = this._collapsedStacks.has(stackId);
       fragment.appendChild(
-        this._createStackHeader(stack, stackNumber, stackId, collapsed)
+        this._createStackHeader(
+          stack,
+          tabStacks.stackName(stackId),
+          stackId,
+          collapsed
+        )
       );
       if (!collapsed) {
         for (const tab of stack) {
@@ -122,7 +120,7 @@ var gSimpleTabManagementPane = {
     this._tabList.replaceChildren(fragment);
   },
 
-  _createStackHeader(stack, number, stackId, collapsed) {
+  _createStackHeader(stack, name, stackId, collapsed) {
     const hibernated = stack.filter(tab => this._isHibernated(tab)).length;
     const toggle = document.createElementNS(
       "http://www.w3.org/1999/xhtml",
@@ -142,7 +140,7 @@ var gSimpleTabManagementPane = {
       "span"
     );
     label.className = "simple-tab-stack-name";
-    label.textContent = `Stack ${number}`;
+    label.textContent = name;
     const count = document.createElementNS(
       "http://www.w3.org/1999/xhtml",
       "span"

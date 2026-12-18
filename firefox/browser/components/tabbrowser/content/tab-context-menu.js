@@ -514,7 +514,9 @@ var TabContextMenu = {
 
     let triggerTab =
       aPopupMenu.triggerNode &&
-      (aPopupMenu.triggerNode.tab || aPopupMenu.triggerNode.closest("tab"));
+      (aPopupMenu.triggerNode.tab ||
+        aPopupMenu.triggerNode.closest(".tab-stack-tab")?.tab ||
+        aPopupMenu.triggerNode.closest("tab"));
     this.contextTab = triggerTab || gBrowser.selectedTab;
     this.contextTab.addEventListener("TabAttrModified", this);
     aPopupMenu.addEventListener("popuphidden", this);
